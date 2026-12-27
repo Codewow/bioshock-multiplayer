@@ -11,7 +11,7 @@
 //     don't know (late join, lost state). A roster of all live ids goes out every 2 s (119).
 //   - Enemies within `radius` (6000 uu) of a player are in every snapshot; the others get a
 //     keepalive entry about once a second.
-//   - On/off: coop.ini [Coop] EnemyReplication (host decides; default 0), !rep on|off; switching
+//   - On/off: coop.ini [Coop] EnemyReplication (host decides; default 1, the normal co-op mode), !rep on|off; switching
 //     off tells the clients (120).
 //   - At `rate` Hz (15) an unreliable snapshot (113) carries, per enemy, nearest first and at most
 //     2 x 22 per tick: position, yaw, velocity (from position deltas: AI moves by root motion),
@@ -100,9 +100,10 @@ constexpr uintptr_t kLocoSlot = 0x40;
 constexpr uintptr_t kRvaGObjData = 0x1897E5C, kRvaGObjNum = 0x1897E60;
 
 // ---- options ----
-// Host: stream enemies to clients. coop.ini [Coop] EnemyReplication=0/1 (default 0), !rep on|off.
+// Host: stream enemies to clients. coop.ini [Coop] EnemyReplication=0/1 (default 1: the normal co-op mode, the one every
+// test ran with; 0 = each copy runs its own enemies, untested for release), !rep on|off.
 // The host decides: clients follow whatever the host streams (g_follow, !rep follow on|off).
-bool g_enabled = false;
+bool g_enabled = true;
 bool g_follow = true;
 float g_radius = 6000.f;
 float g_rate = 15.f;
@@ -2202,7 +2203,7 @@ void StartReplication() {
     for (uint8_t t : {kMsgAnnounce, kMsgSnap, kMsgDeath, kMsgName, kMsgFire, kMsgRequest, kMsgDespawn, kMsgRoster, kMsgTurret})
         MarkMsgTravelFragile(t);
     // coop.ini [Coop] EnemyReplication=0/1: the host's choice (clients follow the host's stream).
-    g_enabled = GetPrivateProfileIntW(L"Coop", L"EnemyReplication", 0, ConfigPath().c_str()) != 0;
+    g_enabled = GetPrivateProfileIntW(L"Coop", L"EnemyReplication", 1, ConfigPath().c_str()) != 0;
     Log("rep: [Coop] EnemyReplication=%d (host setting; clients follow the host)", g_enabled ? 1 : 0);
     g_epoch = static_cast<uint16_t>(GetTickCount() & 0xFFFF);
     AddFrameCallback(&Frame);
