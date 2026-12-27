@@ -57,6 +57,8 @@ void LoadConfig() {
                           ? NetTransport::Steam
                           : NetTransport::Enet;
     g_cfg.steamHost = _wcstoui64(IniString(path, L"Net", L"SteamHost", L"0").c_str(), nullptr, 10);
+    g_cfg.joinPassword = Narrow(IniString(path, L"Net", L"Password", L""));
+    g_cfg.friendsOnly = GetPrivateProfileIntW(L"Net", L"FriendsOnly", 0, path.c_str()) != 0;
     g_cfg.pvp = GetPrivateProfileIntW(L"Net", L"PvP", 0, path.c_str()) != 0;
     g_cfg.pvpRandomRespawn = GetPrivateProfileIntW(L"Net", L"PvPRandomRespawn", 0, path.c_str()) != 0;
     g_cfg.server = GetPrivateProfileIntW(L"Net", L"Server", 0, path.c_str()) != 0;
@@ -93,6 +95,8 @@ void LoadConfig() {
             }
         } else if (StartsWithI(a, L"-cooptransport=")) {
             g_cfg.transport = _wcsicmp(a.c_str() + 15, L"steam") == 0 ? NetTransport::Steam : NetTransport::Enet;
+        } else if (StartsWithI(a, L"-cooppassword=")) {
+            g_cfg.joinPassword = Narrow(a.substr(14));
         } else if (StartsWithI(a, L"-coopport=")) {
             g_cfg.port = _wtoi(a.c_str() + 10);
         } else if (StartsWithI(a, L"-coopbind=")) {
@@ -125,6 +129,7 @@ void LoadConfig() {
         CommandFileAllowed() ? "read" : "off");
     Log("config: transport=%s%s", g_cfg.transport == NetTransport::Steam ? "steam" : "enet",
         g_cfg.transport == NetTransport::Steam && g_cfg.netMode == NetMode::Join ? (g_cfg.steamHost ? " (host SteamID set)" : " (no host SteamID!)") : "");
+    Log("config: join password %s, friends only %d", g_cfg.joinPassword.empty() ? "none" : "set", g_cfg.friendsOnly);
     Log("config: PvP=%d PvPRandomRespawn=%d Server=%d (fps cap %d, resolution '%s', mute %d)", g_cfg.pvp,
         g_cfg.pvpRandomRespawn, g_cfg.server, g_cfg.serverFps, g_cfg.serverResolution.c_str(), g_cfg.serverMute);
 }

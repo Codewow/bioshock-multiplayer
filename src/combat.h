@@ -11,6 +11,8 @@ void CombatCommand(const char* line);
 // bDoNotTakeAnyDamage first. Returns true if it is dead afterwards.
 // directOnKilled: skip native TakeDamage and run OnKilled (remote players' bodies: TakeDamage faults on them).
 bool CombatKillPawn(void* victim, const char* stimuliSet, bool directOnKilled = false);
+// This copy applied damage from `player` to `enemy` in the last `withinMs` (a remote player's damage message).
+bool CombatDamagedRecently(void* enemy, unsigned char player, unsigned withinMs);
 // A DamageStimuliSet by name (TKFragGrenadeStimuliSet, ...); pawn: any pawn for the PvP template fallback.
 void* CombatStimuliSet(const char* name, void* pawn);
 // Extra body yaw (65536 = 360) while a player's body holds its aim pose: the aim sheets are authored in a

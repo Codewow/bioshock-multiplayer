@@ -39,6 +39,7 @@
 #include "rep.h"
 #include "scaling.h"
 #include "steamnet.h"
+#include "browser.h"
 #include "story.h"
 #include "sisters.h"
 #include "world.h"
@@ -108,6 +109,8 @@ void HandleCommand(const char* line) {
     }
     if (perf::Command(line)) return;         // !perf (performance window now)
     if (steamnet::HandleCommand(line)) return;
+    if (BrowserCommand(line)) return;        // !browser (server list)
+    if (MenuCommand(line)) return;           // !menu <page> | join <row> (multiplayer menu, testing aid)
     if (PvpModesCommand(line)) return;       // !mode, !round, !pvpcfg, !team (PvP game modes)
     if (PvpMatchCommand(line)) return;       // !match <map> <mode> (PvP match on a fresh map)
     if (PrefetchCommand(line)) return;       // !prefetch (next-level file cache warming)
@@ -728,6 +731,7 @@ void StartSession() {
     StartNet();
     AddFrameCallback(&SessionFrame);
     StartMenu();
+    StartBrowser();  // server list: Steam lobbies, LAN discovery, master server (no messages)
     StartCombat();
     InitGameSync();
     StartPrefetch();  // after InitGameSync: its CreateFileW IAT hook chains after gamesync's

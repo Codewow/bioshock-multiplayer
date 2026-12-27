@@ -27,6 +27,7 @@
 #include "log.h"
 #include "net.h"
 #include "scripthook.h"
+#include "wire_policy.h"
 #include "worldsync.h"
 
 namespace coop {
@@ -121,6 +122,7 @@ void* ResolveClass(const std::string& path) {
     if (it != g_classCache.end()) return it->second;
     void* c = FindObjectByPath(path);
     if (c && ClassName(c) != "Class") c = nullptr;
+    if (!c) CapMap(g_classCache, 2048);  // class paths come from the wire
     g_classCache[path] = c;
     return c;
 }

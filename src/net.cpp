@@ -3,6 +3,7 @@
 // clients. The network thread never touches engine memory; the game thread publishes/reads plain
 // structs under a lock. Both transports carry the same messages: "channel 0" = reliable + ordered,
 // "channel 1" = unreliable (ENet channels; Steam reliable/unreliable send flags).
+#include <atomic>
 #include "net.h"
 
 #include <winsock2.h>
@@ -16,12 +17,16 @@
 #include "engine.h"
 #include "log.h"
 #include "perf.h"
+#include "player_cap.h"
+#include "statebatch.h"
 #include "steamnet.h"
 #include "wire_policy.h"
 #include "world.h"
 
 namespace coop {
 namespace {
+// The host refused our join password: stop reconnecting until networking restarts (a new password).
+std::atomic<bool> g_passwordRefused{false};
 enum MsgType : uint8_t { kHello = 1, kWelcome = 2, kState = 3, kReject = 4, kLeave = 5, kWorld = 6 };
 constexpr int kChanReliable = 0;
 constexpr int kChanState = 1;
@@ -32,7 +37,9 @@ struct HelloMsg {
     uint8_t type = kHello;
     uint16_t proto = kProtocolVersion;
     char name[24] = {};
+    uint64_t passwordTag = 0;  // JoinPasswordTag (0.1.3; older clients send the 27 bytes before it)
 };
+constexpr size_t kHelloBaseSize = 27;
 struct WelcomeMsg {
     uint8_t type = kWelcome;
     uint8_t yourId = 0;
@@ -40,7 +47,8 @@ struct WelcomeMsg {
 struct RejectMsg {
     uint8_t type = kReject;
     uint16_t hostProto = kProtocolVersion;
-    uint8_t reason = 0;  // 0 protocol mismatch, 1 host full (older clients read only the first 3 bytes)
+    uint8_t reason = 0;  // 0 protocol mismatch, 1 host full, 2 join password (older clients read only the first 3 bytes)
+    uint8_t players = 0, limit = 0;  // reason 1: players in the game and the host's limit for its mode (protocol 3)
 };
 struct StateMsg {
     uint8_t type = kState;
@@ -72,6 +80,8 @@ struct Sample {
 struct Remote {
     std::deque<Sample> history;  // oldest first, ~1 s
     DWORD lastTick = 0;
+    uint32_t seq = 0;      // host: samples received (a batch carries a player only when it has a new one)
+    uint32_t infoVer = 0;  // host: changes when the name or the map changes (from g_infoVer)
 };
 
 // ---- transport seam ----
@@ -163,6 +173,7 @@ struct ModMsg {
 std::vector<ModMsg> g_outMod;                   // any thread -> net thread
 std::vector<std::vector<uint8_t>> g_inMod;      // net thread -> game thread
 MsgHandler g_handlers[256] = {};
+bool g_observe[256] = {};  // host: types whose relayed copies its own handler also sees
 NetStatus g_status;
 
 volatile LONG g_stopNet = 0;     // set by StopNet(); the net thread tears down and exits
@@ -174,7 +185,20 @@ std::map<PeerId, uint8_t> g_peerIds;  // host: peer -> player id
 std::map<PeerId, DWORD> g_pendingPeers;  // host: connected, no Hello yet (since tick); dropped after kHandshakeMs
 std::map<PeerId, PeerBudget> g_budgets;  // host: per-peer receive budget (wire_policy.h)
 constexpr DWORD kHandshakeMs = 10000;
-constexpr size_t kMaxClients = 7;        // players 1..7 (8 with the host: the FFA/TDM/Horde maximum)
+// Join limit for the host's current mode (player_cap.h; set from the game thread by pvpmodes, read on the net thread).
+volatile LONG g_joinLimit = kDefaultCoopPlayers;
+// Host: per guest, what its state batches last carried of each other player (statebatch.h).
+struct BatchSent {
+    uint32_t seq = 0, infoVer = 0;
+    DWORD at = 0, infoAt = 0;
+    int infoRepeats = 0;
+};
+std::map<PeerId, std::map<uint8_t, BatchSent>> g_batchSent;
+uint32_t g_infoVer = 0;          // host: version source for Remote::infoVer
+uint32_t g_localSeq = 0;         // host: PublishLocalState calls (its own entry in the batches)
+uint32_t g_localInfoVer = 0;
+std::string g_localInfoKey;      // host: name + map of its last published state
+std::map<uint8_t, std::pair<std::string, std::string>> g_peerInfo;  // client: id -> name, map from the batches
 constexpr size_t kMaxInMod = 8192;       // queued module messages for the game thread
 
 void CopyStr(char* dst, size_t n, const std::string& s) {
@@ -202,7 +226,7 @@ public:
             addr.host = ENET_HOST_ANY;
             if (Cfg().bindAddress != "0.0.0.0") enet_address_set_host_ip(&addr, Cfg().bindAddress.c_str());
             addr.port = static_cast<enet_uint16>(Cfg().port);
-            host_ = enet_host_create(&addr, 8, 2, 0, 0);
+            host_ = enet_host_create(&addr, kTransportSlots, 2, 0, 0);
             if (!host_) err = "could not listen on port " + std::to_string(Cfg().port) + " (in use?)";
         } else {
             host_ = enet_host_create(nullptr, 1, 2, 0, 0);
@@ -284,7 +308,7 @@ private:
 class SteamTransport : public Transport {
 public:
     bool Open(bool host, std::string& err) override {
-        if (host) return steamnet::Listen(8, err);
+        if (host) return steamnet::Listen(kTransportSlots, err, Cfg().friendsOnly);
         if (!Cfg().steamHost) {
             err = "no host SteamID to join";
             return false;
@@ -349,20 +373,17 @@ void Broadcast(const void* data, size_t len, int chan, bool reliable, PeerId exc
     }
 }
 
-void StoreRemote(const StateMsg& m) {
+void StoreRemoteState(const PlayerState& in) {
     EnterCriticalSection(&g_lock);
-    Remote& r = g_remotes[m.id];
+    const bool fresh = !g_remotes.count(in.id);
+    Remote& r = g_remotes[in.id];
     Sample smp;
     smp.t = NowMs();
-    PlayerState& st = smp.s;
-    st.id = m.id;
-    st.name = CleanPlayerName(m.name, sizeof(m.name));
-    st.map = CleanPeerText(std::string(m.map, strnlen(m.map, sizeof(m.map))), sizeof(m.map));
-    st.location = {m.x, m.y, m.z};
-    st.rotation = {m.pitch, m.yaw, m.roll};
-    st.physics = m.physics;
-    st.velocity = {m.vx, m.vy, m.vz};
-    st.flags = m.flags;
+    smp.s = in;
+    const PlayerState& st = smp.s;
+    if (fresh || r.history.empty() || r.history.back().s.name != st.name || r.history.back().s.map != st.map)
+        r.infoVer = ++g_infoVer;
+    ++r.seq;
     // A map change or a big jump (teleport, respawn) restarts the history instead of gliding.
     if (!r.history.empty()) {
         const PlayerState& prev = r.history.back().s;
@@ -374,6 +395,48 @@ void StoreRemote(const StateMsg& m) {
     while (r.history.size() > 2 && smp.t - r.history.front().t > 1000.0) r.history.pop_front();
     r.lastTick = GetTickCount();
     LeaveCriticalSection(&g_lock);
+}
+
+void StoreRemote(const StateMsg& m) {
+    PlayerState st;
+    st.id = m.id;
+    st.name = CleanPlayerName(m.name, sizeof(m.name));
+    st.map = CleanPeerText(std::string(m.map, strnlen(m.map, sizeof(m.map))), sizeof(m.map));
+    st.location = {m.x, m.y, m.z};
+    st.rotation = {m.pitch, m.yaw, m.roll};
+    st.physics = m.physics;
+    st.velocity = {m.vx, m.vy, m.vz};
+    st.flags = m.flags;
+    StoreRemoteState(st);
+}
+
+// Client: one state batch from the host (statebatch.h). Entries of players whose name/map has not arrived yet are
+// skipped (the host repeats the info every 2 s).
+void HandleStateBatch(const uint8_t* data, size_t len, uint8_t me) {
+    std::vector<CompactState> es;
+    if (!DecodeStateBatch(data, len, es)) {
+        static unsigned bad = 0;
+        if (bad++ % 100 == 0) Log("net: dropped a malformed state batch (%u so far)", bad);
+        return;
+    }
+    for (const CompactState& e : es) {
+        if (e.id == me) continue;
+        if (e.hasInfo) {
+            g_peerInfo[e.id] = {CleanPlayerName(e.name.c_str(), e.name.size()), CleanPeerText(e.map, kStateMapMax)};
+        }
+        auto it = g_peerInfo.find(e.id);
+        if (it == g_peerInfo.end()) continue;
+        PlayerState st;
+        st.id = e.id;
+        st.name = it->second.first;
+        st.map = it->second.second;
+        st.location = {e.x, e.y, e.z};
+        st.rotation = {e.pitch, e.yaw, e.roll};
+        st.physics = e.physics;
+        st.velocity = {static_cast<float>(e.vx), static_cast<float>(e.vy), static_cast<float>(e.vz)};
+        st.flags = e.flags;
+        StoreRemoteState(st);
+    }
 }
 
 void RemoveRemote(uint8_t id) {
@@ -419,15 +482,19 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
     }
     switch (data[0]) {
         case kHello: {
-            if (!host || len < sizeof(HelloMsg)) return;
+            if (!host || len < kHelloBaseSize) return;
             if (g_peerIds.count(from)) return;  // already handshaken: a second Hello would take a new id each time
             HelloMsg h;
-            memcpy(&h, data, sizeof(h));
+            memcpy(&h, data, len < sizeof(h) ? len : sizeof(h));
             const std::string name = CleanPlayerName(h.name, sizeof(h.name));
-            if (g_peerIds.size() >= kMaxClients) {
-                Log("net: rejecting '%s': host full (%u players)", name.c_str(), static_cast<unsigned>(g_peerIds.size()) + 1);
+            const int limit = static_cast<int>(g_joinLimit);
+            const int players = SessionPlayers(static_cast<int>(g_peerIds.size()), !Cfg().server);
+            if (!JoinAllowed(static_cast<int>(g_peerIds.size()), !Cfg().server, limit)) {
+                Log("net: rejecting '%s': server full (%d/%d players)", name.c_str(), players, limit);
                 RejectMsg r;
                 r.reason = 1;
+                r.players = static_cast<uint8_t>(players);
+                r.limit = static_cast<uint8_t>(limit);
                 Send(from, &r, sizeof(r), kChanReliable, true);
                 g_tr->DisconnectLater(from);
                 g_pendingPeers.erase(from);
@@ -438,6 +505,15 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
                 RejectMsg r;
                 Send(from, &r, sizeof(r), kChanReliable, true);
                 g_tr->DisconnectLater(from);
+                return;
+            }
+            if (!Cfg().joinPassword.empty() && h.passwordTag != JoinPasswordTag(Cfg().joinPassword)) {
+                Log("net: rejecting '%s': join password %s", name.c_str(), h.passwordTag ? "wrong" : "missing");
+                RejectMsg r;
+                r.reason = 2;
+                Send(from, &r, sizeof(r), kChanReliable, true);
+                g_tr->DisconnectLater(from);
+                g_pendingPeers.erase(from);
                 return;
             }
             uint8_t id = NextFreeId();
@@ -460,10 +536,16 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
         }
         case kReject: {
             if (host) return;
+            if (len >= 4 && data[3] == 2) g_passwordRefused = true;  // retrying cannot help until it changes
             uint16_t hp = 0;
             if (len >= 3) memcpy(&hp, data + 1, 2);
-            if (len >= sizeof(RejectMsg) && data[3] == 1)
-                SetState("rejected by host: the game is full");
+            if (len >= 4 && data[3] == 2)
+                SetState(Cfg().joinPassword.empty() ? "rejected by host: this game needs a join password ([Net] Password=)"
+                                                    : "rejected by host: wrong join password");
+            else if (len >= 4 && data[3] == 1)
+                SetState(len >= sizeof(RejectMsg) && data[5]
+                             ? "rejected by host: server full (" + std::to_string(data[4]) + "/" + std::to_string(data[5]) + " players)"
+                             : std::string("rejected by host: server full"));
             else
                 SetState("rejected by host: protocol mismatch (host " + std::to_string(hp) + ", ours " +
                          std::to_string(kProtocolVersion) + ")");
@@ -477,14 +559,21 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
                 auto it = g_peerIds.find(from);
                 if (it == g_peerIds.end()) return;  // not handshaken
                 m.id = it->second;                  // never trust the client's id
-                StoreRemote(m);
-                Broadcast(&m, sizeof(m), kChanState, false, from);  // relay
+                StoreRemote(m);                     // relayed in the next state batches (SendStateBatches)
             } else {
                 EnterCriticalSection(&g_lock);
                 uint8_t me = g_status.localId;
                 LeaveCriticalSection(&g_lock);
                 if (m.id != me) StoreRemote(m);
             }
+            break;
+        }
+        case kStateBatchType: {
+            if (host) return;  // only the host sends batches
+            EnterCriticalSection(&g_lock);
+            const uint8_t me = g_status.localId;
+            LeaveCriticalSection(&g_lock);
+            HandleStateBatch(data, len, me);
             break;
         }
         case kWorld: {
@@ -502,7 +591,10 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
             break;
         }
         case kLeave: {
-            if (!host && len >= sizeof(LeaveMsg)) RemoveRemote(data[1]);
+            if (!host && len >= sizeof(LeaveMsg)) {
+                RemoveRemote(data[1]);
+                g_peerInfo.erase(data[1]);  // a new player may get this id
+            }
             break;
         }
         default: {
@@ -528,7 +620,8 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
                     } else {
                         for (auto& kv : g_peerIds)
                             if (kv.second == to && kv.first != from) Send(kv.first, m.data(), m.size(), kChanReliable, reliable);
-                        return;  // not for the host
+                        if (!g_observe[m[0]] || to == 0) return;  // not for the host
+                        // Observed type (ObserveRelayedMsg): the host's handler also sees it (its own record).
                     }
                 }
             } else if (!ClientAcceptMsg(m[0], m[1], m.size())) {
@@ -560,10 +653,79 @@ void SendLocalState() {
     m.physics = s.physics;
     m.vx = s.velocity.X; m.vy = s.velocity.Y; m.vz = s.velocity.Z;
     m.flags = s.flags;
-    if (Cfg().netMode == NetMode::Host) {
-        Broadcast(&m, sizeof(m), kChanState, false, 0);
-    } else if (g_server && g_tr->Connected(g_server)) {
-        Send(g_server, &m, sizeof(m), kChanState, false);
+    if (Cfg().netMode != NetMode::Host && g_server && g_tr->Connected(g_server))
+        Send(g_server, &m, sizeof(m), kChanState, false);  // the host's own state goes out in its state batches
+}
+
+// Host, every kStateBatchTickMs: one batch per guest with the players that have a sample it has not had yet
+// (rate-limited by distance and map, statebatch.h). Replaces the per-message relay of protocol 2.
+void SendStateBatches() {
+    struct Src {
+        PlayerState s;
+        uint32_t seq, infoVer;
+    };
+    std::vector<Src> src;
+    src.reserve(g_remotes.size() + 1);
+    EnterCriticalSection(&g_lock);
+    if (g_localValid) {
+        PlayerState s = g_local;
+        s.id = g_status.localId;
+        s.name = Cfg().playerName;
+        const std::string key = s.name + '\n' + s.map;
+        if (key != g_localInfoKey) g_localInfoKey = key, g_localInfoVer = ++g_infoVer;
+        src.push_back(Src{std::move(s), g_localSeq, g_localInfoVer});
+    }
+    for (auto& kv : g_remotes)
+        if (!kv.second.history.empty()) src.push_back(Src{kv.second.history.back().s, kv.second.seq, kv.second.infoVer});
+    LeaveCriticalSection(&g_lock);
+    if (src.empty()) return;
+    const DWORD now = GetTickCount();
+    std::vector<CompactState> out;
+    std::vector<uint8_t> pkt;
+    for (auto& peer : g_peerIds) {
+        const uint8_t to = peer.second;
+        const Src* self = nullptr;
+        for (const Src& x : src)
+            if (x.s.id == to) self = &x;
+        std::map<uint8_t, BatchSent>& sent = g_batchSent[peer.first];
+        out.clear();
+        for (const Src& x : src) {
+            if (x.s.id == to) continue;
+            BatchSent& b = sent[x.s.id];
+            const bool infoDue = b.infoVer != x.infoVer || b.infoRepeats > 0 || now - b.infoAt >= kInfoRefreshMs;
+            if (b.seq == x.seq && !(infoDue && b.infoVer != x.infoVer)) continue;  // nothing new
+            bool sameMap = self && self->s.map == x.s.map;
+            float d2 = 0.f;
+            if (sameMap) {
+                const float dx = self->s.location.X - x.s.location.X, dy = self->s.location.Y - x.s.location.Y,
+                            dz = self->s.location.Z - x.s.location.Z;
+                d2 = dx * dx + dy * dy + dz * dz;
+            }
+            if (b.at && now - b.at < StateMinIntervalMs(sameMap, d2)) continue;
+            CompactState e;
+            e.id = x.s.id;
+            e.x = x.s.location.X, e.y = x.s.location.Y, e.z = x.s.location.Z;
+            e.pitch = static_cast<uint16_t>(x.s.rotation.Pitch & 0xFFFF);
+            e.yaw = static_cast<uint16_t>(x.s.rotation.Yaw & 0xFFFF);
+            e.roll = static_cast<uint16_t>(x.s.rotation.Roll & 0xFFFF);
+            e.physics = x.s.physics;
+            e.vx = PackVelocity(x.s.velocity.X), e.vy = PackVelocity(x.s.velocity.Y), e.vz = PackVelocity(x.s.velocity.Z);
+            e.flags = x.s.flags;
+            if (infoDue) {
+                e.hasInfo = true;
+                e.name = x.s.name;
+                e.map = x.s.map;
+                if (b.infoVer != x.infoVer) b.infoRepeats = kInfoRepeat;
+                else if (b.infoRepeats > 0) --b.infoRepeats;
+                b.infoVer = x.infoVer;
+                b.infoAt = now;
+            }
+            b.seq = x.seq;
+            b.at = now;
+            out.push_back(std::move(e));
+        }
+        size_t next = 0;
+        while (next < out.size() && EncodeStateBatch(out, &next, pkt)) Send(peer.first, pkt.data(), pkt.size(), kChanState, false);
     }
 }
 
@@ -585,6 +747,8 @@ void TeardownTransport() {
     g_peerIds.clear();
     g_pendingPeers.clear();
     g_budgets.clear();
+    g_batchSent.clear();
+    g_peerInfo.clear();
 }
 
 void SetTransportName(const std::string& s) {
@@ -660,15 +824,23 @@ DWORD WINAPI NetThread(LPVOID) {
         Connect();
     }
 
-    DWORD lastSend = 0, lastRetry = GetTickCount();
+    DWORD lastSend = 0, lastBatch = 0, lastRetry = GetTickCount();
+    g_passwordRefused = false;
     while (!g_stopNet) {
         NetEvent ev;
-        while (g_tr->Service(ev, 5)) {
+        // Wait up to 5 ms for the first event, then drain what is queued without waiting, at most ~5 ms: with 16
+        // players packets arrive every ~2 ms, and a loop that always waits 5 ms for the next one could keep
+        // receiving and starve the batches and the outgoing messages below.
+        uint32_t waitMs = 5;
+        const DWORD drainStart = GetTickCount();
+        while (g_tr->Service(ev, waitMs)) {
+            waitMs = 0;
             switch (ev.kind) {
                 case NetEvent::Connect:
                     if (!host) {
                         HelloMsg h;
                         CopyStr(h.name, sizeof(h.name), Cfg().playerName);
+                        h.passwordTag = JoinPasswordTag(Cfg().joinPassword);
                         Send(ev.peer, &h, sizeof(h), kChanReliable, true);
                         SetState("connected, handshaking");
                     } else {
@@ -691,18 +863,22 @@ DWORD WINAPI NetThread(LPVOID) {
                             perf::NetPeerGone(static_cast<uintptr_t>(ev.peer));
                             RemoveRemote(l.id);
                             g_peerIds.erase(it);
+                            g_batchSent.erase(ev.peer);
+                            for (auto& kv : g_batchSent) kv.second.erase(l.id);  // a new player may get this id
                             Broadcast(&l, sizeof(l), kChanReliable, true, 0);
                         }
                     } else if (ev.peer == g_server) {
                         g_server = 0;
+                        g_peerInfo.clear();
                         EnterCriticalSection(&g_lock);
                         g_remotes.clear();
                         LeaveCriticalSection(&g_lock);
-                        SetState("disconnected; retrying");
+                        if (!g_passwordRefused) SetState("disconnected; retrying");  // else keep the password message
                         lastRetry = GetTickCount();
                     }
                     break;
             }
+            if (GetTickCount() - drainStart > 5) break;  // the rest waits for the next pass (a few ms)
         }
         DWORD now = GetTickCount();
         if (host) {
@@ -716,7 +892,7 @@ DWORD WINAPI NetThread(LPVOID) {
                 }
             }
         }
-        if (!host && !g_server && now - lastRetry > 3000) {
+        if (!host && !g_server && !g_passwordRefused && now - lastRetry > 3000) {
             lastRetry = now;
             Connect();
         }
@@ -745,6 +921,10 @@ DWORD WINAPI NetThread(LPVOID) {
                     Send(g_server, m.bytes.data(), m.bytes.size(), chan, m.reliable);
                 }
             }
+        }
+        if (host && now - lastBatch >= kStateBatchTickMs) {
+            lastBatch = now;
+            SendStateBatches();
         }
         if (now - lastSend >= kSendIntervalMs) {
             lastSend = now;
@@ -792,6 +972,10 @@ void SendWorldEvent(WorldEventKind kind, const std::string& path) {
 bool g_travelFragile[256] = {};
 bool g_noHandlerLogged[256] = {};
 void MarkMsgTravelFragile(uint8_t type) { g_travelFragile[type] = true; }
+void ObserveRelayedMsg(uint8_t type) {
+    if (type >= kModuleMsgFirst) g_observe[type] = true;
+}
+
 void RegisterMsgHandler(uint8_t type, MsgHandler handler) {
     if (type >= kModuleMsgFirst) g_handlers[type] = handler;
 }
@@ -823,13 +1007,23 @@ void PumpNetMessages() {
             continue;
         }
         MsgHandler h = g_handlers[m[0]];
-        if (h) h(m[1], m.data() + kModHeader, m.size() - kModHeader);
-        else if (!g_noHandlerLogged[m[0]]) {
+        if (h) {
+            g_lookupPeer = m[1];  // object lookups in the handler count against this sender (wire_policy.h)
+            h(m[1], m.data() + kModHeader, m.size() - kModHeader);
+            g_lookupPeer = 0xFF;
+        } else if (!g_noHandlerLogged[m[0]]) {
             g_noHandlerLogged[m[0]] = true;  // once per type: unknown types must not fill the log
             Log("net: no handler for message type %u (logged once)", m[0]);
         }
     }
 }
+
+void SetJoinLimit(int players) {
+    if (players < 1) players = 1;
+    if (players > kMaxSessionPlayers) players = kMaxSessionPlayers;
+    InterlockedExchange(&g_joinLimit, players);
+}
+int JoinLimit() { return static_cast<int>(g_joinLimit); }
 
 bool IsHost() { return Cfg().netMode != NetMode::Join; }
 
@@ -897,10 +1091,23 @@ bool StartNetRuntime(NetMode mode, const std::string& address, int port, const s
     return StartNetRuntimeTransport(mode, Cfg().transport, 0, address, port, name);
 }
 
+namespace {
+bool g_haveNextPassword = false;
+std::string g_nextPassword;
+}  // namespace
+void SetNextNetPassword(const std::string& password) {
+    g_nextPassword = password;
+    g_haveNextPassword = true;
+}
+
 bool StartNetRuntimeTransport(NetMode mode, NetTransport transport, uint64_t steamHost, const std::string& address,
                               int port, const std::string& name) {
     if (!StopNet()) return false;
     Config& c = MutableCfg();  // net thread is stopped: safe to change
+    if (g_haveNextPassword) {
+        c.joinPassword = g_nextPassword;
+        g_haveNextPassword = false;
+    }
     c.netMode = mode;
     c.transport = transport;
     if (steamHost) c.steamHost = steamHost;
@@ -919,6 +1126,7 @@ void PublishLocalState(const PlayerState& s) {
     EnterCriticalSection(&g_lock);
     g_local = s;
     g_localValid = true;
+    ++g_localSeq;
     LeaveCriticalSection(&g_lock);
 }
 

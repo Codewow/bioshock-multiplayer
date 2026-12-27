@@ -24,6 +24,8 @@ bool PvpMatchCommand(const char* line);
 void PvpMatchSetHealth(int hp);
 // A !match / menu start sequence is under way (it may pass through the main menu map).
 bool PvpMatchStarting();
+// The mode of that start (1 ffa, 2 tdm, 3 horde; 0 = none): the host's join limit follows it during the travel.
+int PvpMatchStartingMode();
 
 // ---- render thread: ImGui page body (inside the multiplayer menu window) ----------------------------
 void DrawPvpMatchPage();

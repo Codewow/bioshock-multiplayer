@@ -404,6 +404,31 @@ std::string LogSanitize(const std::string& in) {
                 i += bad;
                 continue;
             }
+            // Bytes that are not valid UTF-8 (random peer bytes) are written as \xNN, so a log stays readable text.
+            if (c >= 0x80) {
+                const size_t len = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+                bool valid = len && i + len <= in.size();
+                for (size_t k = 1; valid && k < len; ++k) valid = (static_cast<unsigned char>(in[i + k]) & 0xC0) == 0x80;
+                if (valid && len == 3) {
+                    const unsigned char d = static_cast<unsigned char>(in[i + 1]);
+                    valid = !(c == 0xE0 && d < 0xA0) && !(c == 0xED && d >= 0xA0);  // overlong, surrogates
+                }
+                if (valid && len == 4) {
+                    const unsigned char d = static_cast<unsigned char>(in[i + 1]);
+                    valid = !(c == 0xF0 && d < 0x90) && !(c == 0xF4 && d >= 0x90);
+                }
+                if (!valid) {
+                    static const char kHex[] = "0123456789ABCDEF";
+                    out += "\\x";
+                    out += kHex[c >> 4];
+                    out += kHex[c & 15];
+                    ++i;
+                    continue;
+                }
+                out.append(in, i, len);
+                i += len;
+                continue;
+            }
         }
         out += in[i++];
     }

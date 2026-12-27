@@ -62,10 +62,12 @@
 #include "perf.h"
 #include "net.h"
 #include "overlay.h"
+#include "player_cap.h"
 #include "puppets.h"
 #include "pvpmodes.h"
 #include "scripthook.h"
 #include "server.h"
+#include "wire_policy.h"
 
 namespace coop {
 namespace {
@@ -402,6 +404,8 @@ int g_hitsSentTo[256] = {};  // per victim (autocombat counts these as hits on a
 int g_ignoredLogged = 0;
 std::vector<HitMsg> g_loopbackHits;  // hits on the fake test body, applied to ourselves next frame
 void ApplyHit(const HitMsg& m, bool test);
+void NoteHitSeen(uint8_t attacker, uint8_t victim);
+bool HitSeenRecently(uint8_t attacker, uint8_t victim, DWORD withinMs);
 
 bool HasStim(const HitMsg& m, uint8_t type) {
     for (int i = 0; i < m.nStim; ++i)
@@ -418,8 +422,10 @@ void SendHit(HitMsg& m, void* damager) {
         l.attacker = kFakePuppetId;  // the fake body is the damager: direction indicator, kill credit
         l.victim = LocalPlayerId();
         g_loopbackHits.push_back(l);
+        NoteHitSeen(l.attacker, l.victim);
     } else {
         SendMsg(kMsgHit, &m, sizeof(m), m.victim, true);
+        if (IsHost()) NoteHitSeen(m.attacker, m.victim);
     }
     ++g_hitsSent;
     ++g_hitsSentTo[m.victim];
@@ -1188,6 +1194,16 @@ void OnKill(uint8_t victim, uint8_t killer, const char* weapon, bool relay = fal
             weapon = "Splicer";
         }
     }
+    // Kill credit on the host: only for a killer the host saw hit that victim in the last 15 s (its own record of the
+    // hits it sent, applied or relayed), not for any name a death message gives.
+    if (IsHost() && killer != kNoPlayer && killer != victim && !PvpModesBotName(killer) && !PvpModesBotName(victim) &&
+        !HitSeenRecently(killer, victim, 15000)) {
+        static RejectLog rejects;
+        uint32_t n = 0;
+        if (rejects.Note(victim, GetTickCount(), n))
+            Log("pvp: no kill credit for player %u on player %u (%u claim(s); no hit seen)", killer, victim, n);
+        killer = kNoPlayer;
+    }
     const bool botKill = PvpModesBotName(victim) || (killer != kNoPlayer && PvpModesBotName(killer));
     std::string text;
     const bool pvpKill = killer != kNoPlayer && killer != victim;
@@ -1416,6 +1432,92 @@ void OnSessionMsg(uint8_t from, const uint8_t* data, size_t len) {
     ApplySession(s.pvp != 0, s.serverId);
 }
 
+// ---- Hit checks (the receiving copy; the host also checks the hits it relays) -------------------------------------
+// Bounds from wire_policy.h: stimulus types in the engine's enum, damage per hit and hits per second under caps no
+// weapon reaches, and an attacker who is alive (or just died: projectiles in flight) on the victim's map in range.
+std::map<uint16_t, HitRate> g_hitRates;     // attacker << 8 | victim
+std::map<uint16_t, DWORD> g_hitSeen;        // host: attacker << 8 | victim -> last plausible hit (kill credit)
+DWORD g_deadSince[256] = {};
+RejectLog g_hitRejects;
+
+bool PlayerPos(uint8_t id, const std::vector<PlayerState>& remotes, const LocalPlayer& lp, FVector& at, std::string& map, bool& dead) {
+    if (id == LocalPlayerId()) {
+        if (!lp.pawn) return false;
+        at = lp.location;
+        map = CurrentMapName();
+        dead = Health(lp.pawn) <= 0.f;
+        return true;
+    }
+    for (auto& r : remotes)
+        if (r.id == id && r.ageMs < 3000) {
+            at = r.location;
+            map = r.map;
+            dead = (r.flags & kPlayerDead) != 0;
+            return true;
+        }
+    return false;
+}
+
+const char* HitProblem(const HitMsg& m) {
+    const DWORD now = GetTickCount();
+    const LocalPlayer lp = ReadLocalPlayer();
+    const std::vector<PlayerState> remotes = RemotePlayers();
+    HitFacts f;
+    f.melee = m.melee != 0;
+    f.simple = m.kind != kHitFull;
+    f.simpleType = m.simpleType;
+    f.simpleAmount = m.amount;
+    f.simpleChance = m.kind == kHitFull ? 1.f : (m.chance > 0.f ? m.chance : 1.f);
+    f.crit = m.crit;
+    f.atten = m.kind == kHitFull ? m.attenuation : 1.f;
+    uint8_t types[kMaxStim];
+    float amounts[kMaxStim], chances[kMaxStim];
+    f.nStim = m.kind == kHitFull ? m.nStim : 0;
+    for (int i = 0; i < f.nStim; ++i) types[i] = m.stim[i].type, amounts[i] = m.stim[i].amount, chances[i] = m.stim[i].chance;
+    f.stimType = types;
+    f.stimAmount = amounts;
+    f.stimChance = chances;
+    FVector a{}, v{};
+    std::string am, vm;
+    bool ad = false, vd = false;
+    const bool haveA = PlayerPos(m.attacker, remotes, lp, a, am, ad);
+    const bool haveV = PlayerPos(m.victim, remotes, lp, v, vm, vd);
+    if (haveA) {
+        if (!ad) g_deadSince[m.attacker] = 0;
+        else if (!g_deadSince[m.attacker]) g_deadSince[m.attacker] = now ? now : 1;
+        f.attackerDeadMs = ad ? now - g_deadSince[m.attacker] : 0;
+    }
+    if (haveA && haveV) {
+        f.attackerKnown = true;
+        f.sameMap = _stricmp(am.c_str(), vm.c_str()) == 0;
+        const float dx = a.X - v.X, dy = a.Y - v.Y, dz = a.Z - v.Z;
+        f.distance = sqrtf(dx * dx + dy * dy + dz * dz);
+    }
+    if (const char* why = CheckPvpHit(f)) return why;
+    const uint16_t key = static_cast<uint16_t>(m.attacker << 8 | m.victim);
+    if (!g_hitRates.count(key)) CapMap(g_hitRates, 1024);
+    if (!ChargeHitRate(g_hitRates[key], now, HitTotal(f))) return "fire rate over the cap";
+    return nullptr;
+}
+
+bool HitPlausible(const HitMsg& m, uint8_t from) {
+    const char* why = HitProblem(m);
+    if (!why) return true;
+    uint32_t n = 0;
+    if (g_hitRejects.Note(from, GetTickCount(), n)) Log("pvp: refused %u hit(s) from player %u (%s)", n, from, why);
+    return false;
+}
+
+void NoteHitSeen(uint8_t attacker, uint8_t victim) {
+    const uint16_t key = static_cast<uint16_t>(attacker << 8 | victim);
+    if (!g_hitSeen.count(key)) CapMap(g_hitSeen, 1024);
+    g_hitSeen[key] = GetTickCount();
+}
+bool HitSeenRecently(uint8_t attacker, uint8_t victim, DWORD withinMs) {
+    const auto it = g_hitSeen.find(static_cast<uint16_t>(attacker << 8 | victim));
+    return it != g_hitSeen.end() && GetTickCount() - it->second <= withinMs;
+}
+
 void OnHitMsg(uint8_t from, const uint8_t* data, size_t len) {
     if (len < sizeof(HitMsg)) return;
     HitMsg m;
@@ -1423,6 +1525,12 @@ void OnHitMsg(uint8_t from, const uint8_t* data, size_t len) {
     if (m.ver != kWireVersion || m.nStim > kMaxStim) return;
     if (!g_pvp) {
         Log("pvp: hit from player %u ignored (PvP off)", from);
+        return;
+    }
+    if (IsHost() && m.victim != LocalPlayerId() && m.attacker == from) {
+        // A hit the host relayed between two other players (net.cpp ObserveRelayedMsg): the host's own record of who
+        // fought whom, for kill credit. The victim's copy applies it.
+        if (HitPlausible(m, from)) NoteHitSeen(m.attacker, m.victim);
         return;
     }
     if (m.victim != LocalPlayerId() || m.attacker != from) {
@@ -1437,6 +1545,8 @@ void OnHitMsg(uint8_t from, const uint8_t* data, size_t len) {
         Log("pvp: hit from player %u dropped (spawn protection)", from);
         return;
     }
+    if (!HitPlausible(m, from)) return;
+    if (IsHost()) NoteHitSeen(m.attacker, m.victim);
     ApplyHit(m, false);
 }
 
@@ -1555,11 +1665,23 @@ void DrawPvp(bool panelVisible) {
     ImGui::SetNextWindowBgAlpha(0.75f);
     ImGui::Begin("PvP", nullptr,
                  ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
-    ImGui::TextDisabled("PvP on   kills / deaths");
-    if (g_uiScores.empty()) ImGui::TextDisabled("no kills yet");
-    for (auto& s : g_uiScores) {
-        if (s.me) ImGui::TextColored(ImVec4(1.f, 0.8f, 0.3f, 1.f), "%-20s %3d / %d", s.name.c_str(), s.kills, s.deaths);
-        else ImGui::Text("%-20s %3d / %d", s.name.c_str(), s.kills, s.deaths);
+    if (g_uiScores.empty()) {
+        ImGui::TextDisabled("PvP on   kills / deaths");
+        ImGui::TextDisabled("no kills yet");
+    }
+    // 16 players + bots: balanced columns of at most 10 rows (player_cap.h).
+    const BoardLayout lay = ScoreboardLayout(static_cast<int>(g_uiScores.size()), 10);
+    for (int col = 0; col < lay.columns; ++col) {
+        if (col) ImGui::SameLine(0.f, ImGui::GetFontSize() * 2.f);
+        ImGui::BeginGroup();
+        ImGui::TextDisabled(col ? "         kills / deaths" : "PvP on   kills / deaths");
+        const size_t from = static_cast<size_t>(col) * lay.rowsPerColumn;
+        for (size_t i = from; i < g_uiScores.size() && i < from + lay.rowsPerColumn; ++i) {
+            const UiScore& s = g_uiScores[i];
+            if (s.me) ImGui::TextColored(ImVec4(1.f, 0.8f, 0.3f, 1.f), "%-20s %3d / %d", s.name.c_str(), s.kills, s.deaths);
+            else ImGui::Text("%-20s %3d / %d", s.name.c_str(), s.kills, s.deaths);
+        }
+        ImGui::EndGroup();
     }
     ImGui::End();
 }
@@ -1633,6 +1755,7 @@ void StartPvp() {
     g_randomRespawn = Cfg().pvpRandomRespawn;
     RegisterMsgHandler(kMsgSession, &OnSessionMsg);
     RegisterMsgHandler(kMsgHit, &OnHitMsg);
+    ObserveRelayedMsg(kMsgHit);
     RegisterMsgHandler(kMsgKill, &OnKillMsg);
     RegisterMsgHandler(kMsgScores, &OnScoresMsg);
     RegisterMsgHandler(kMsgStatus, &OnStatusMsg);

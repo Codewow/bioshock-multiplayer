@@ -757,4 +757,5 @@ bool PvpMatchCommand(const char* line) {
     return true;
 }
 bool PvpMatchStarting() { return g_run.phase != Phase::Idle; }
+int PvpMatchStartingMode() { return g_run.phase == Phase::Idle ? 0 : g_run.s.mode + 1; }
 }  // namespace coop

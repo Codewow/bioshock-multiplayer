@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "browser.h"
 #include "config.h"
 #include "engine.h"
 #include "pvpmatch.h"
@@ -35,13 +36,14 @@
 #include "overlay.h"
 #include "profile.h"
 #include "steamnet.h"
+#include "wire_policy.h"
 
 namespace coop {
 namespace {
 constexpr int kMaxRecent = 6;
 constexpr size_t kMaxName = 23;  // HelloMsg/StateMsg name[24]
 
-enum class Page { Main, Host, Join, PvP, Settings, Match };
+enum class Page { Main, Host, Join, PvP, Settings, Match, Browser };
 enum class ReqKind { None, Host, Join, Stop, Quit };
 
 struct Request {
@@ -69,6 +71,13 @@ std::mutex g_initMu;
 bool g_uiInit = false;
 Page g_page = Page::Main;
 char g_name[32] = {};
+// Join password ([Net] Password): a host asks players for it, a joining player sends it. Edited on the Host, Join and
+// Settings pages (F10) and the native HOST / SETTINGS pages; asked for when a listed game needs one.
+char g_password[64] = {};
+// A server list game that needs a password, waiting for the password prompt (0 none, 1 native page, 2 F10).
+int g_pwJoinFrom = 0;
+BrowserJoin g_pwJoin;
+std::string g_pwJoinName;
 char g_addr[96] = {};
 char g_pvpAddr[96] = {};
 int g_port = 27960;
@@ -81,7 +90,7 @@ NetTransport g_transport = NetTransport::Enet;  // co-op host/join pages (PvP se
 char g_steamHost[32] = {};                      // join over Steam: host SteamID as typed
 
 // Text prompt (ImGui) used by the native pages for address/port/name entry.
-enum class Field { None, Address, Port, PvPAddress, PvPPort, Name, DefaultPort, SteamHost };
+enum class Field { None, Address, Port, PvPAddress, PvPPort, Name, DefaultPort, SteamHost, Password, ListPassword };
 volatile LONG g_promptOpen = 0;
 Field g_promptField = Field::None;  // guarded by g_mu
 char g_promptBuf[96] = {};
@@ -207,6 +216,10 @@ std::string JoinTarget(const Request& r) {
 }
 
 void ApplyRequest(const Request& r) {
+    if (r.kind == ReqKind::Host || r.kind == ReqKind::Join) {
+        SetNextNetPassword(g_password);  // applied while the network is stopped (net.h)
+        IniWrite(L"Net", L"Password", g_password);
+    }
     switch (r.kind) {
         case ReqKind::Host: {
             Log("menu: host requested (%s, port %d, name '%s')", Steam(r) ? "steam" : "enet", r.port, r.name.c_str());
@@ -279,12 +292,13 @@ void OpenPrompt(Field f, const std::string& title, const std::string& value);
 
 constexpr int kRows = 10;
 constexpr size_t kRowChars = 34;
-enum class NPage { Main, Host, Join, PvP, Settings, Match };
+enum class NPage { Main, Host, Join, PvP, Settings, Match, Browser };
 enum NAct {
     NA_None, NA_Host, NA_Join, NA_PvP, NA_Settings, NA_Stop, NA_Back, NA_StartHost, NA_EditAddr, NA_EditPort,
     NA_Recent0, NA_Recent1, NA_Recent2, NA_JoinNow, NA_EditName, NA_EditDefPort, NA_TogglePanel, NA_OpenImGui,
     NA_Quit, NA_ToggleTransport, NA_Invite, NA_EditSteamHost, NA_Friend0, NA_Friend1,
-    NA_Match, NA_MatchMap, NA_MatchMode, NA_MatchKills, NA_MatchTime, NA_MatchFF, NA_MatchStart, NA_MatchBots
+    NA_Match, NA_MatchMap, NA_MatchMode, NA_MatchKills, NA_MatchTime, NA_MatchFF, NA_MatchStart, NA_MatchBots,
+    NA_Browser, NA_ListMatch, NA_BrMode, NA_BrShow, NA_BrServer0, NA_BrServer1, NA_BrPage, NA_BrRefresh, NA_EditPassword
 };
 struct NRow {
     char kind;
@@ -296,6 +310,30 @@ std::vector<NRow> g_nRows;
 int g_nSel = -1;
 DWORD g_nLastRefresh = 0;
 std::vector<steamnet::FriendHost> g_nFriends;  // friends listed on the native join page
+
+// Native SERVER LIST page (same serverlist backends as the F10 page; its own filter state). Each game takes two rows:
+// its name (selectable: joins) and a summary line (mode, map, players, ping); kBrPerPage games per page.
+constexpr size_t kBrPerPage = 2;
+int g_nbMode = 0;    // 0 any, 1 co-op, 2 ffa, 3 tdm, 4 horde
+int g_nbShow = 0;    // bit 0: not full, bit 1: all versions
+int g_nbPage = 0;
+std::vector<serverlist::ServerEntry> g_nbShown;  // the games on the current page (row order)
+const char* const kBrModeTags[] = {"", "coop", "ffa", "tdm", "horde"};
+const char* const kBrModeNames[] = {"ANY", "CO-OP", "FREE-FOR-ALL", "TEAM DM", "HORDE"};
+
+// The filtered, sorted games (ping first, unknown last) and the page's slice in g_nbShown.
+std::vector<serverlist::ServerEntry> NBrowserFiltered(bool* running) {
+    std::vector<serverlist::ServerEntry> all = BrowserRowsSnapshot(running), out;
+    serverlist::Filter f;
+    f.mode = kBrModeTags[g_nbMode];
+    f.notFull = (g_nbShow & 1) != 0;
+    f.versionMatch = (g_nbShow & 2) == 0;
+    for (const auto& e : all)
+        if (serverlist::PassesFilter(e, f, kProtocolVersion)) out.push_back(e);
+    serverlist::SortEntries(out, serverlist::SortKey::Name, true);
+    serverlist::SortEntries(out, serverlist::SortKey::Ping, true);
+    return out;
+}
 
 std::string Upper(std::string s) {
     for (auto& ch : s)
@@ -329,6 +367,7 @@ std::vector<NRow> BuildRows(NPage p) {
             r.push_back({'h', "MULTIPLAYER", NA_None});
             r.push_back({'s', "HOST CO-OP GAME", NA_Host});
             r.push_back({'s', "JOIN GAME", NA_Join});
+            r.push_back({'s', "SERVER LIST (F10)", NA_Browser});
             r.push_back({'s', "JOIN PVP SERVER", NA_PvP});
             if (ns.mode != "join") r.push_back({'s', "PVP MATCH (MAP + MODE)", NA_Match});
             r.push_back({'s', "SETTINGS", NA_Settings});
@@ -347,6 +386,8 @@ std::vector<NRow> BuildRows(NPage p) {
                                       std::to_string(g_port), NA_None});
             }
             r.push_back({'s', ns.mode == "host" ? "RESTART HOSTING" : "START HOSTING", NA_StartHost});
+            r.push_back({'s', BrowserListingRowText(), NA_ListMatch});
+            r.push_back({'s', g_password[0] ? "PASSWORD: SET (SELECT TO CHANGE)" : "PASSWORD: NONE (SELECT TO SET)", NA_EditPassword});
             if (g_transport == NetTransport::Steam && ns.mode == "host")
                 r.push_back({'s', "INVITE FRIENDS (STEAM OVERLAY)", NA_Invite});
             if (ns.mode == "host") r.push_back({'s', "STOP HOSTING", NA_Stop});
@@ -398,10 +439,44 @@ std::vector<NRow> BuildRows(NPage p) {
             r.push_back({'i', st.empty() ? std::string("* = RECOMMENDED MAP") : st, NA_None});
             break;
         }
+        case NPage::Browser: {
+            bool running = false;
+            const std::vector<serverlist::ServerEntry> games = NBrowserFiltered(&running);
+            const int pages = serverlist::PageCount(games.size(), kBrPerPage);
+            g_nbPage = serverlist::ClampPage(g_nbPage, games.size(), kBrPerPage);
+            g_nbShown.clear();
+            for (size_t i = g_nbPage * kBrPerPage; i < games.size() && g_nbShown.size() < kBrPerPage; ++i)
+                g_nbShown.push_back(games[i]);
+            r.push_back({'h', games.empty() ? std::string("SERVER LIST")
+                                            : "SERVER LIST: " + std::to_string(games.size()) + (games.size() == 1 ? " GAME" : " GAMES"),
+                         NA_None});
+            r.push_back({'s', std::string("MODE: ") + kBrModeNames[g_nbMode], NA_BrMode});
+            static const char* const shows[] = {"SHOW: SAME VERSION", "SHOW: SAME VERSION, NOT FULL", "SHOW: ALL VERSIONS",
+                                                "SHOW: ALL VERSIONS, NOT FULL"};
+            r.push_back({'s', shows[g_nbShow & 3], NA_BrShow});
+            for (size_t i = 0; i < g_nbShown.size(); ++i) {
+                const serverlist::ServerEntry& e = g_nbShown[i];
+                const bool joinable = e.info.proto == kProtocolVersion;  // other versions: shown, not selectable
+                r.push_back({joinable ? 's' : 'i', (e.info.password ? "[PW] " : "") + e.info.name, NA_BrServer0 + static_cast<int>(i)});
+                r.push_back({'i', "  " + serverlist::CompactSummary(e, kProtocolVersion, kRowChars - 2), NA_None});
+            }
+            if (pages > 1)
+                r.push_back({'s', "NEXT PAGE (" + std::to_string(g_nbPage + 1) + "/" + std::to_string(pages) + ")", NA_BrPage});
+            else
+            {
+                std::string st = running ? std::string("SEARCHING...") : games.empty() ? std::string("NO GAMES FOUND") : ResultText();
+                if (st.empty() || st == "working...") st = "SELECT A GAME TO JOIN";
+                r.push_back({'i', st, NA_None});
+            }
+            r.push_back({'s', running ? "REFRESH (SEARCHING...)" : "REFRESH", NA_BrRefresh});
+            r.push_back({'s', "BACK", NA_Back});
+            break;
+        }
         case NPage::Settings:
             r.push_back({'h', "SETTINGS", NA_None});
             r.push_back({'s', std::string("NAME: ") + g_name, NA_EditName});
             r.push_back({'s', "PORT: " + std::to_string(g_port), NA_EditDefPort});
+            r.push_back({'s', g_password[0] ? "JOIN PASSWORD: SET" : "JOIN PASSWORD: NONE", NA_EditPassword});
             r.push_back({'s', std::string("STATUS PANEL: ") + (OverlayPanelVisible() ? "ON" : "OFF"), NA_TogglePanel});
             r.push_back({'s', "MORE OPTIONS (F10)", NA_OpenImGui});
             r.push_back({'s', "BACK", NA_Back});
@@ -412,7 +487,8 @@ std::vector<NRow> BuildRows(NPage p) {
 }
 
 bool NSetRow(int i, const NRow* row) {
-    const std::string text = row ? Upper(row->text) : std::string();
+    // Server and player names reach these rows: plain text only (the row is a Flash text field).
+    const std::string text = row ? Upper(PlainMenuText(row->text)) : std::string();
     const wchar_t* kind = !row ? L"x" : row->kind == 's' ? L"s" : row->kind == 'h' ? L"h" : L"i";
     return FlashCallStrStrInt(L"CoopSetRow", W(text), kind, i);
 }
@@ -571,6 +647,58 @@ void NSelect(int row) {
             g_transport = g_transport == NetTransport::Steam ? NetTransport::Enet : NetTransport::Steam;
             break;
         case NA_Invite: steamnet::OpenInviteOverlay(); break;
+        case NA_ListMatch: BrowserCycleListing(); break;
+        case NA_Browser:
+            g_nbPage = 0;
+            BrowserRequestRefresh();
+            NPush(NPage::Browser);
+            return;
+        case NA_BrMode:
+            g_nbMode = (g_nbMode + 1) % 5;
+            g_nbPage = 0;
+            break;
+        case NA_BrShow:
+            g_nbShow = (g_nbShow + 1) & 3;
+            g_nbPage = 0;
+            break;
+        case NA_BrPage: {
+            bool running = false;
+            const size_t n = NBrowserFiltered(&running).size();
+            g_nbPage = (g_nbPage + 1) % serverlist::PageCount(n, kBrPerPage);
+            break;
+        }
+        case NA_BrRefresh:
+            BrowserRequestRefresh();
+            break;
+        case NA_BrServer0:
+        case NA_BrServer1: {
+            const size_t i = static_cast<size_t>(act - NA_BrServer0);
+            if (i >= g_nbShown.size()) break;
+            const BrowserJoin j = BrowserJoinFor(g_nbShown[i]);
+            if (j.password) {  // ask for the password first (NApplyPrompt joins)
+                g_pwJoinFrom = 1;
+                g_pwJoin = j;
+                g_pwJoinName = g_nbShown[i].info.name;
+                OpenPrompt(Field::ListPassword, "Password for " + g_pwJoinName, g_password);
+                return;
+            }
+            Log("menu: native server list: join '%s' via %s", g_nbShown[i].info.name.c_str(), j.steam ? "steam relay" : "direct");
+            if (j.steam) {
+                g_transport = NetTransport::Steam;
+                NJoinSteam(j.steamHost);
+            } else if (!j.address.empty() && j.port > 0) {
+                g_transport = NetTransport::Enet;
+                LogAddAddressSecret(j.address);  // log privacy (log.h)
+                strncpy_s(g_addr, j.address.c_str(), _TRUNCATE);
+                g_port = j.port;
+                NJoin(false);
+            } else {
+                SetResult("That listing has no address to join.");
+                break;
+            }
+            NPush(NPage::Join);  // the join page shows the connection state (or the restart step)
+            return;
+        }
         case NA_EditSteamHost: OpenPrompt(Field::SteamHost, "Host SteamID (17 digits)", g_steamHost); return;
         case NA_Friend0:
         case NA_Friend1: {
@@ -607,6 +735,7 @@ void NSelect(int row) {
             return;
         }
         case NA_EditName: OpenPrompt(Field::Name, "Player name", g_name); return;
+        case NA_EditPassword: OpenPrompt(Field::Password, "Join password (empty = none)", g_password); return;
         case NA_EditDefPort: OpenPrompt(Field::DefaultPort, "Default port", std::to_string(g_port)); return;
         case NA_TogglePanel: {
             const bool on = !OverlayPanelVisible();
@@ -623,8 +752,30 @@ void NSelect(int row) {
     NRender(true);
 }
 
+void PostBrowserJoin(const BrowserJoin& j);
+
+// A game picked on the native server list page once its password is known.
+void NJoinListed(const BrowserJoin& j, const std::string& name) {
+    Log("menu: native server list: join '%s' via %s", name.c_str(), j.steam ? "steam relay" : "direct");
+    if (j.steam) {
+        g_transport = NetTransport::Steam;
+        NJoinSteam(j.steamHost);
+    } else if (!j.address.empty() && j.port > 0) {
+        g_transport = NetTransport::Enet;
+        LogAddAddressSecret(j.address);  // log privacy (log.h)
+        strncpy_s(g_addr, j.address.c_str(), _TRUNCATE);
+        g_port = j.port;
+        NJoin(false);
+    } else {
+        SetResult("That listing has no address to join.");
+        return;
+    }
+    NPush(NPage::Join);
+}
+
 // A value typed into the ImGui prompt.
 void NApplyPrompt(Field f, bool ok, const std::string& value) {
+    if (!ok && f == Field::ListPassword) g_pwJoinFrom = 0;  // cancelled: no join
     if (ok) {
         std::string v = value;
         while (!v.empty() && v.back() == ' ') v.pop_back();
@@ -652,6 +803,19 @@ void NApplyPrompt(Field f, bool ok, const std::string& value) {
                 uint64_t id = 0;
                 if (steamnet::ParseSteamId(v.c_str(), id)) strncpy_s(g_steamHost, v.c_str(), _TRUNCATE);
                 else SetResult("That is not a SteamID (17 digits, starts with 7656).");
+                break;
+            }
+            case Field::Password:
+            case Field::ListPassword: {
+                strncpy_s(g_password, v.c_str(), _TRUNCATE);
+                IniWrite(L"Net", L"Password", g_password);
+                const int from = f == Field::ListPassword ? g_pwJoinFrom : 0;
+                g_pwJoinFrom = 0;
+                if (from == 1) {
+                    NJoinListed(g_pwJoin, g_pwJoinName);
+                    return;
+                }
+                if (from == 2) PostBrowserJoin(g_pwJoin);
                 break;
             }
             case Field::Name: {
@@ -817,7 +981,14 @@ void DrawPrompt(float scale) {
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
         if (focus) ImGui::SetKeyboardFocusHere();
         ImGui::SetNextItemWidth(-1.f);
-        if (ImGui::InputText("##value", g_promptBuf, sizeof(g_promptBuf), ImGuiInputTextFlags_EnterReturnsTrue))
+        Field pf;
+        {
+            std::lock_guard<std::mutex> l(g_mu);
+            pf = g_promptField;
+        }
+        const bool secret = pf == Field::Password || pf == Field::ListPassword;
+        if (ImGui::InputText("##value", g_promptBuf, sizeof(g_promptBuf),
+                             ImGuiInputTextFlags_EnterReturnsTrue | (secret ? ImGuiInputTextFlags_Password : 0)))
             ok = true;
         if (ImGui::Button("OK", ImVec2(120.f * scale, 0.f))) ok = true;
         ImGui::SameLine();
@@ -835,6 +1006,7 @@ void InitUi() {
     g_uiInit = true;
     const Config& c = Cfg();
     strncpy_s(g_name, c.playerName.c_str(), _TRUNCATE);
+    strncpy_s(g_password, c.joinPassword.c_str(), _TRUNCATE);
     strncpy_s(g_addr, c.address.c_str(), _TRUNCATE);
     g_port = c.port;
     std::string pvp = IniRead(L"Menu", L"PvPAddress", L"");
@@ -876,12 +1048,17 @@ void StatusBlock() {
 
 void NameField() {
     ImGui::InputText("Player name", g_name, kMaxName + 1);
+    ImGui::InputTextWithHint("Join password", "none", g_password, sizeof(g_password), ImGuiInputTextFlags_Password);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Hosting: players must give this password to join (empty = anyone).\n"
+                          "Joining: the password of the game you join. Saved to coop.ini [Net] Password.");
 }
 
 void PageMain() {
     const bool active = GetNetStatus().mode != "off";
     if (BigButton("Host co-op game")) g_page = Page::Host;
     if (BigButton("Join a game")) g_page = Page::Join;
+    if (BigButton("Server list")) g_page = Page::Browser;
     if (BigButton("Join a PvP server")) g_page = Page::PvP;
     if (GetNetStatus().mode != "join" && BigButton("PvP match (pick map + mode)")) g_page = Page::Match;
     if (BigButton("Settings")) g_page = Page::Settings;
@@ -940,6 +1117,7 @@ void PageHost() {
                                ips.c_str(), g_port);
         }
     }
+    DrawListingOptions();
     ImGui::Checkbox("Host automatically next launch", &g_saveAsStartup);
     if (BigButton(GetNetStatus().mode == "host" ? "Restart hosting" : "Start hosting")) {
         Request r;
@@ -960,6 +1138,29 @@ void PostSteamJoin(uint64_t id) {
     r.transport = NetTransport::Steam;
     r.steamHost = id;
     r.name = Trimmed(g_name);
+    r.saveAsStartup = g_saveAsStartup;
+    Post(r);
+}
+
+// A row picked on the Server list page: Steam relay by SteamID, or direct ENet address:port.
+void PostBrowserJoin(const BrowserJoin& j) {
+    if (j.steam) {
+        g_transport = NetTransport::Steam;
+        PostSteamJoin(j.steamHost);
+        return;
+    }
+    if (j.address.empty() || j.port <= 0) {
+        SetResult("That listing has no address to join.");
+        return;
+    }
+    g_transport = NetTransport::Enet;
+    LogAddAddressSecret(j.address);  // log privacy (log.h)
+    Request r;
+    r.kind = ReqKind::Join;
+    r.address = j.address;
+    r.port = j.port;
+    r.name = Trimmed(g_name);
+    r.pvp = j.pvp;
     r.saveAsStartup = g_saveAsStartup;
     Post(r);
 }
@@ -1105,6 +1306,66 @@ const char* RepoDisplay() {
     return s.c_str();
 }
 
+bool MenuCommand(const char* line) {
+    if (strncmp(line, "menu ", 5) != 0) return false;
+    const char* a = line + 5;
+    InitUi();
+    if (strncmp(a, "join ", 5) == 0) {
+        BrowserJoin j;
+        const int row = atoi(a + 5);
+        if (BrowserRow(row, &j)) {
+            Log("menu: !menu join: server list row %d", row);
+            PostBrowserJoin(j);
+        } else {
+            Log("menu: !menu join: no joinable server list row %d", row);
+        }
+        return true;
+    }
+    if (strcmp(a, "hide") == 0) {
+        SetMenuVisible(false);
+        return true;
+    }
+    // "!menu native main|host|browser": the game's own MULTIPLAYER pages (patched front end); "!menu select <row>".
+    if (strncmp(a, "native", 6) == 0) {
+        const char* pg = a[6] == ' ' ? a + 7 : "main";
+        SetMenuVisible(false);
+        g_nStack.clear();
+        g_nStack.push_back(NPage::Main);
+        if (strcmp(pg, "host") == 0) g_nStack.push_back(NPage::Host);
+        if (strcmp(pg, "browser") == 0) {
+            g_nbPage = 0;
+            BrowserRequestRefresh();
+            g_nStack.push_back(NPage::Browser);
+        }
+        g_nSel = -1;
+        Log("menu: !menu native %s -> %d", pg, NRender(false));
+        return true;
+    }
+    if (strncmp(a, "select ", 7) == 0) {
+        NSelect(atoi(a + 7));
+        return true;
+    }
+    if (strncmp(a, "prompt ", 7) == 0) {  // testing aid: answer the open text prompt (as if typed + Enter)
+        if (g_promptOpen) {
+            {
+                std::lock_guard<std::mutex> l(g_mu);
+                strncpy_s(g_promptBuf, a + 7, _TRUNCATE);
+            }
+            ClosePrompt(true);
+            Log("menu: !menu prompt: answered");
+        } else {
+            Log("menu: !menu prompt: no prompt open");
+        }
+        return true;
+    }
+    g_page = strcmp(a, "host") == 0      ? Page::Host
+             : strcmp(a, "join") == 0    ? Page::Join
+             : strcmp(a, "browser") == 0 ? Page::Browser
+                                         : Page::Main;
+    SetMenuVisible(true);
+    return true;
+}
+
 void DrawSessionBanner() {
     static bool shown = false;
     static DWORD until = 0;
@@ -1141,12 +1402,13 @@ void DrawMenu() {
                             ImVec2(0.5f, 0.5f));
     // Fonts and style are already scaled to the window (hud.h); only fixed widths need the factor.
     const float scale = HudScale();
-    const float w = (std::min)(560.f * scale, io.DisplaySize.x - 16.f);
+    const float w = (std::min)((g_page == Page::Browser ? 860.f : 560.f) * scale, io.DisplaySize.x - 16.f);
     ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0.f), ImVec2(w, io.DisplaySize.y));
     ImGui::SetNextWindowBgAlpha(0.92f);
     bool open = true;
     const char* titles[] = {"Multiplayer", "Multiplayer - Host co-op game", "Multiplayer - Join a game",
-                            "Multiplayer - Join a PvP server", "Multiplayer - Settings", "Multiplayer - PvP match"};
+                            "Multiplayer - Join a PvP server", "Multiplayer - Settings", "Multiplayer - PvP match",
+                            "Multiplayer - Server list"};
     char title[96];
     snprintf(title, sizeof(title), "%s###coopmenu", titles[static_cast<int>(g_page)]);
     if (ImGui::Begin(title, &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
@@ -1160,6 +1422,22 @@ void DrawMenu() {
                 break;
             case Page::Settings: PageSettings(); break;
             case Page::Match: DrawPvpMatchPage(); break;
+            case Page::Browser: {
+                BrowserJoin j;
+                if (DrawServerListPage(&j)) {
+                    if (j.password) {
+                        g_pwJoinFrom = 2;
+                        g_pwJoin = j;
+                        OpenPrompt(Field::ListPassword, "Password for this game", g_password);
+                    } else {
+                        PostBrowserJoin(j);
+                    }
+                }
+                if (!ProfileRedirectActive())
+                    ImGui::TextWrapped("Joining needs a restart: this copy was started on your own save profile, and "
+                                       "joining copies always use a separate one. Your choice is saved to coop.ini.");
+                break;
+            }
         }
         if (g_page != Page::Main) {
             ImGui::Spacing();

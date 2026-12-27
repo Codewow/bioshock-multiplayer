@@ -83,6 +83,7 @@
 #include "worldsync.h"
 #include "guestkit.h"
 #include "loadout.h"
+#include "wire_policy.h"
 
 namespace coop {
 extern std::string g_hostQuest, g_hostQuestMap;
@@ -394,6 +395,7 @@ void* CachedClass(const std::string& name) {
     auto it = g_classCache.find(name);
     if (it != g_classCache.end() && it->second && ObjectName(it->second) == name) return it->second;
     void* c = FindLoadedClass(name.c_str());
+    if (!c) CapMap(g_classCache, 4096);  // class names come from the wire
     g_classCache[name] = c;
     return c;
 }
@@ -1440,6 +1442,7 @@ bool OnScriptExecute(void* self, void* /*func*/, void* parms) {
             }
         }
         ++g_cnt.hostExec;
+        CapMap(g_hostLastExec, 8192);
         g_hostLastExec[ObjectPath(self) + "|" + ClassName(msg)] = now;
         HostBroadcast(self, msg);
         MaybeQueueGrant(msg, g_origin, "host", self);
@@ -2289,6 +2292,7 @@ void OnTrigger(uint8_t from, const uint8_t* p, size_t n) {
     const std::string key = std::to_string(from) + "|" + std::to_string(kind) + "|" + path;
     auto it = g_trigSeen.find(key);
     if (it != g_trigSeen.end() && now - it->second < 1500) return;
+    if (it == g_trigSeen.end()) CapMap(g_trigSeen, 4096);
     g_trigSeen[key] = now;
     void* t = ResolvePath(path);
     const char* need = kind <= kTrVolLeave ? "TriggerVolume" : kind <= kTrRadExit ? "TriggerRadius" : "InPlayerViewTrigger";
@@ -2385,7 +2389,10 @@ void OnForward(uint8_t from, const uint8_t* p, size_t n) {
     g_origin = 0;
     DeleteMessageObj(msg);
     const bool ran = g_cnt.hostExec != before;
-    if (ran) g_hostFwdExec[path + "|" + wm.cls] = NowMs();
+    if (ran) {
+        CapMap(g_hostFwdExec, 8192);
+        g_hostFwdExec[path + "|" + wm.cls] = NowMs();
+    }
     if (ran) ++g_cnt.fwdRun;
     else ++g_cnt.fwdRefused;
     Note("player %u fwd %s (%s) msg %s -> %s%s%s", from, path.c_str(), LabelOf(script).c_str(), Describe(wm).c_str(),

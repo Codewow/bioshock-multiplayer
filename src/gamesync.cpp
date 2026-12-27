@@ -57,6 +57,7 @@
 #include <vector>
 
 #include "config.h"
+#include "wire_policy.h"
 #include "engine.h"
 #include "iat_hook.h"
 #include "loadout.h"
@@ -171,7 +172,7 @@ bool g_selfFrozen = false;  // either side: our game is frozen by the barrier
 float g_savedDilation = 1.f;
 constexpr size_t kChunkData = 1000 - sizeof(SaveChunkHdr);
 constexpr int kChunksPerFrame = 48;              // ~47 KB per frame
-constexpr uint32_t kMaxSaveBytes = 64u << 20;    // sanity limit
+constexpr uint32_t kMaxSaveBytes = 64u << 20;    // sanity limit (late saves reach ~14 MB)
 constexpr uint64_t kSaveTimeoutMs = 60000;
 constexpr uint64_t kHostArriveDelayMs = 4000;    // after a level change, before saving for clients
 constexpr uint64_t kClientRequestGapMs = 8000;
@@ -318,6 +319,13 @@ bool RewritePath(const wchar_t* in, std::wstring& out) {
     if (!in || g_syncDir.empty()) return false;
     const int i = FindSyncComponent(in);
     if (i < 0) return false;
+    if (!SafeSlotTail(in + i + 1)) {
+        // Names inside a save decide this path: one that would leave the sync folder opens nothing.
+        static int said = 0;
+        if (said++ < 5) Log("sync: refused a save-slot path that leaves the sync folder");
+        out = g_syncDir + L"\\<refused>";
+        return true;
+    }
     out = g_syncDir;
     out += L'\\';
     for (const wchar_t* p = in + i + 1; *p; ++p) out += (*p == L'/') ? L'\\' : *p;
@@ -839,18 +847,7 @@ void HostTravel(const std::string& url, const char* why) {
 }
 
 // Only map names, start labels and plain options: letters, digits, - _ . # ? = and spaces.
-bool SaneUrl(const char* u) {
-    if (!u[0] || strlen(u) > 200) return false;
-    for (const char* p = u; *p; ++p) {
-        const char c = *p;
-        if (!(isalnum(static_cast<unsigned char>(c)) || strchr("-_.#?= ", c))) return false;
-    }
-    std::string l = u;
-    for (auto& c : l) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    const std::string map = l.substr(0, l.find_first_of("?#"));
-    if (map.empty() || map == "none") return false;  // no map: the travel kills the game
-    return l.rfind("entry", 0) != 0 && l.find("?load") == std::string::npos && l.find("?restart") == std::string::npos;
-}
+bool SaneUrl(const char* u) { return SaneTravelUrl(u ? u : ""); }  // wire_policy.h
 
 // ---- Shared New Game intro (user 2026-12-22: "any way for all coop players to see the intro cinematic too?") ----
 // Before: guests waited until the host had arrived on 0-Lighthouse and then loaded its save, so they never saw the
@@ -1175,20 +1172,32 @@ std::wstring SafeFileName(const std::string& n) {
         if (!(iswalnum(c) || c == L'-' || c == L'_')) c = L'_';
     return w;
 }
+// The host this progress belongs to: its SteamID (Steam) or the address and port joined (ENet). Not the host's display
+// name, which any host can choose.
 std::string HostKey() {
-    for (auto& r : RemotePlayers())
-        if (r.id == 0 && !r.name.empty()) return r.name;
     if (Cfg().transport == NetTransport::Steam && Cfg().steamHost) return "steam-" + std::to_string(Cfg().steamHost);
     return Cfg().address + "-" + std::to_string(Cfg().port);
 }
-std::wstring GuestStatePath() {
+std::wstring GuestStateDir() {
     wchar_t local[MAX_PATH] = {};
     if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) return L"";
     return std::wstring(local) + L"\\BioShockCoop\\profiles\\" + SafeFileName(Cfg().profile.empty() ? Cfg().playerName : Cfg().profile) +
-           L"\\GuestState\\" + SafeFileName(HostKey()) + L".txt";
+           L"\\GuestState\\";
+}
+std::wstring GuestStatePath() {
+    const std::wstring dir = GuestStateDir();
+    return dir.empty() ? dir : dir + SafeFileName(HostKey()) + L".txt";
 }
 std::string ReadGuestProgress() {
-    const std::wstring path = GuestStatePath();
+    std::wstring path = GuestStatePath();
+    // Progress saved before 0.1.3 is named after the host's display name: read it once if there is none under the new
+    // key yet (the next save writes the new file).
+    if (!path.empty() && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        for (auto& r : RemotePlayers())
+            if (r.id == 0 && !r.name.empty()) {
+                const std::wstring old = GuestStateDir() + SafeFileName(r.name) + L".txt";
+                if (GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES) path = old;
+            }
     std::string out;
     HANDLE f = path.empty() ? INVALID_HANDLE_VALUE : CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return out;
@@ -1342,6 +1351,13 @@ void FinishRx() {
         Log("sync: transfer %u hash mismatch (%016llx, expected %016llx); asking again", g_rx.xfer, h, g_rx.hash);
         SendMsg(kMsgSaveAck, &ack, sizeof(ack), kToHost);
         RequestSync(kReasonRecover, true);
+        return;
+    }
+    if (!LooksLikeSaveFile(g_rx.buf.data(), g_rx.buf.size(), kMaxSaveBytes)) {
+        Log("sync: transfer %u is not a save file; ignored", g_rx.xfer);
+        g_rx.buf.clear();
+        g_rx.buf.shrink_to_fit();
+        SendMsg(kMsgSaveAck, &ack, sizeof(ack), kToHost);
         return;
     }
     if (!WriteSyncFile(g_rx.buf)) {

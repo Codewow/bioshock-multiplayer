@@ -48,6 +48,7 @@
 //    when the player fires / casts / hits a player (combat.cpp, pvp.cpp). The victim drops PvP hits
 //    (pvp.cpp OnHitMsg); attackers skip sending them after the 88 kind 1 notice.
 #include "arena.h"
+#include "player_cap.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -105,7 +106,8 @@ struct SpawnReqMsg {
     uint32_t mapHash;
 };
 struct SpawnSetMsg {
-    uint8_t ver, reason, source, pad;
+    uint8_t ver, reason, source;
+    uint8_t ring;  // players already sent to this point lately (0 = none): stand on ring slot `ring` around it
     uint16_t seq, roundId;
     uint32_t mapHash;
     uint32_t protectMs;
@@ -380,6 +382,9 @@ DWORD g_hordeArrive = 0;
 
 // Spawn protection.
 DWORD g_protectUntil = 0;
+// Revived in the Vita-Chamber, not yet moved to the host's spawn point: PvP hits are dropped (16-player FFA test,
+// 2026-12-27: a second death inside the chamber, before the spawn teleport, sent the game to its game-over menu).
+DWORD g_reviveGuardUntil = 0;
 std::map<uint8_t, DWORD> g_otherProtect;
 
 // Clearing.
@@ -1019,15 +1024,18 @@ struct Tree {
     std::vector<float> dist;
     std::vector<int> parent;  // next step towards the source
 };
-Tree Dijkstra(int src) {
+// Shortest walk distances from the nearest of several sources (one source: the usual tree).
+Tree DijkstraMulti(const std::vector<int>& srcs) {
     Tree t;
     t.dist.assign(g_graph.size(), 1e30f);
     t.parent.assign(g_graph.size(), -1);
-    if (src < 0) return t;
     using QE = std::pair<float, int>;
     std::priority_queue<QE, std::vector<QE>, std::greater<QE>> q;
-    t.dist[src] = 0.f;
-    q.push({0.f, src});
+    for (int src : srcs) {
+        if (src < 0 || src >= static_cast<int>(g_graph.size()) || t.dist[src] == 0.f) continue;
+        t.dist[src] = 0.f;
+        q.push({0.f, src});
+    }
     while (!q.empty()) {
         auto [d, u] = q.top();
         q.pop();
@@ -1041,6 +1049,7 @@ Tree Dijkstra(int src) {
     }
     return t;
 }
+Tree Dijkstra(int src) { return DijkstraMulti(std::vector<int>{src}); }
 // Yaw along the walk path from `at` towards the tree's source: the point ~400 uu (up to 10 steps) down the path.
 // Coordinator review (Medical TDM: views at a dark door close up): the aim is the farthest node down the path (up to
 // 20 steps, 3000 uu) that the spawn still sees, at least 600 uu away; without traces the first node past 600 uu.
@@ -1288,20 +1297,22 @@ NearPick PickNear(uint8_t forId, uint8_t reason, const std::vector<FVector>& opp
     // distance, so players came back 3000 uu apart through a wall but 13000 uu apart on foot, and met once in 4
     // minutes. The band now uses the walking distance (walk graph) from every opponent; the straight-line distance
     // only keeps the minimum (no spawn right next to someone through a thin wall).
-    std::vector<Tree> oppTrees;
+    // One multi-source search from every opponent (16 players, 2026-12-27: a tree per opponent and a nearest-node
+    // lookup per candidate per tree cost 30-50 ms per spawn with 15 opponents). Same distances: the nearest opponent.
+    Tree oppTree;
+    bool haveOppTree = false;
     if (!opp.empty()) {
         EnsureGraph();
-        if (!g_graph.empty())
+        if (!g_graph.empty()) {
+            std::vector<int> srcs;
             for (auto& o : opp) {
                 const int n = NearestGraphNode(o);
-                if (n >= 0) oppTrees.push_back(Dijkstra(n));
+                if (n >= 0) srcs.push_back(n);
             }
+            if (!srcs.empty()) oppTree = DijkstraMulti(srcs), haveOppTree = true;
+        }
     }
-    auto pathNd = [&](const FVector& p) {
-        float best = 1e30f;
-        for (auto& t : oppTrees) best = (std::min)(best, PathDist(t, p));
-        return best;
-    };
+    auto pathNd = [&](const FVector& p) { return haveOppTree ? PathDist(oppTree, p) : 1e30f; };
     std::vector<std::pair<float, size_t>> band;
     size_t fallback = SIZE_MAX;
     float fbD = 1e30f;
@@ -1324,7 +1335,7 @@ NearPick PickNear(uint8_t forId, uint8_t reason, const std::vector<FVector>& opp
             continue;
         }
         // Walking distance when the graph knows both ends; the straight line otherwise.
-        const float wd = oppTrees.empty() ? nd : pathNd(p);
+        const float wd = !haveOppTree ? nd : pathNd(p);
         const float use = wd < 1e29f ? wd : nd;
         if (nd >= g_near.minDist && use <= g_near.radius)
             // TDM respawns: much more random, so a team cannot learn where the other comes back.
@@ -1483,6 +1494,13 @@ void HostSpawn(uint8_t forId, uint8_t reason, uint16_t seq) {
     m.yaw = g_pickYawSet ? g_pickYaw : c.yaw;
     g_pickYawSet = false;
     m.enemyDist = nEnemies && ranked[0].first >= 0.f ? ranked[0].first : -1.f;
+    {   // 16 players, few candidates: count who was sent here lately; they stand on rings around it (player_cap.h)
+        const DWORD now = GetTickCount();
+        int stacked = 0;
+        for (auto& a : g_assigns)
+            if (a.id != forId && now - a.tick < (reason == kRsMatchStart ? 60000u : 5000u) && Dist2(a.loc, c.loc) < 150.f * 150.f) ++stacked;
+        m.ring = static_cast<uint8_t>(stacked > 60 ? 60 : stacked);
+    }
     g_assigns.push_back(Assign{forId, c.loc, GetTickCount()});
     while (g_assigns.size() > 64) g_assigns.erase(g_assigns.begin());
     Log("arena: host: spawn for player %u (%s): %s #%u at (%.0f, %.0f, %.0f) yaw %d, nearest enemy %.0f uu (%d enemies, %u "
@@ -1544,7 +1562,15 @@ bool TeleportTo(const SpawnSetMsg& m) {
     if (!lp.pawn) return false;
     const FVector from = lp.location;
     FVector at = m.loc;
-    bool ok = TryMove(lp.pawn, at);
+    bool ok = false;
+    if (m.ring) {  // others were sent to this point: our ring slot around it first, then the point itself
+        float dx = 0.f, dy = 0.f;
+        SpawnRingOffset(m.ring, &dx, &dy);
+        at = FVector{m.loc.X + dx, m.loc.Y + dy, m.loc.Z};
+        ok = TryMove(lp.pawn, at);
+        if (!ok) at = m.loc;
+    }
+    if (!ok) ok = TryMove(lp.pawn, at);
     if (!ok) {  // no room: next-nearest verified candidates (never a no-check move)
         EnsureCandidates();
         std::vector<std::pair<float, const Cand*>> alt;
@@ -1563,6 +1589,7 @@ bool TeleportTo(const SpawnSetMsg& m) {
     }
     SetViewRotation(FRotator{0, m.yaw, 0});
     HealFull(lp.pawn);
+    g_reviveGuardUntil = 0;  // spawn protection takes over
     g_contact = ContactWatch{};
     g_contact.on = true;
     g_contact.tick = GetTickCount();
@@ -2185,6 +2212,7 @@ void LocalFrame(const LocalPlayer& lp, DWORD now, bool active) {
         if (active && g_set.spawns) {
             if (!g_manualRevived) ReleaseStation(lp.pawn);
             HealFull(lp.pawn);
+            g_reviveGuardUntil = now + 4000;  // until the spawn teleport (or 4 s)
             RequestSpawn(kRsRespawn);
         }
     }
@@ -3342,7 +3370,9 @@ void ArenaAssignMatchSpawns() {
 
 bool ArenaHandlesRespawn() { return g_set.spawns && PvpModesArenaActive(); }
 
-bool ArenaLocalProtected() { return g_protectUntil && Remaining(g_protectUntil) > 0; }
+bool ArenaLocalProtected() {
+    return (g_protectUntil && Remaining(g_protectUntil) > 0) || (g_reviveGuardUntil && Remaining(g_reviveGuardUntil) > 0);
+}
 
 bool ArenaPlayerProtected(uint8_t id) {
     auto it = g_otherProtect.find(id);

@@ -141,6 +141,9 @@ struct Api {
     int(__cdecl* GetAuthenticationStatus)(void*, void*) = nullptr;
     void(__cdecl* MessageRelease)(Message*) = nullptr;
     uint64_t(__cdecl* IdentityGetSteamID64)(const Identity*) = nullptr;
+    // Optional (FriendsOnly=1): the remote identity of a connection, and the friends check.
+    bool(__cdecl* GetConnectionInfo)(void*, HSteamNetConnection, void*) = nullptr;
+    bool(__cdecl* HasFriend)(void*, uint64_t, int) = nullptr;
     // ISteamNetworkingUtils
     void(__cdecl* InitRelayNetworkAccess)(void*) = nullptr;
     int(__cdecl* GetRelayNetworkStatus)(void*, void*) = nullptr;
@@ -181,6 +184,14 @@ std::map<HSteamNetConnection, ConnState> g_conns;
 HSteamListenSocket g_listen = 0;
 HSteamNetPollGroup g_group = 0;
 int g_maxPeers = 8;
+bool g_friendsOnly = false;
+// The SteamID that opened connection c (0 = unknown). SteamNetConnectionInfo_t starts with the remote identity.
+uint64_t RemoteSteamId(HSteamNetConnection c) {
+    if (!g_api.GetConnectionInfo || !g_api.IdentityGetSteamID64) return 0;
+    alignas(8) uint8_t info[1024] = {};  // the struct is < 1 KB in every SDK
+    if (!g_api.GetConnectionInfo(g_sockets, c, info)) return 0;
+    return g_api.IdentityGetSteamID64(reinterpret_cast<const Identity*>(info));
+}
 DWORD g_lastStatusPoll = 0;
 
 template <typename T>
@@ -233,6 +244,9 @@ bool ResolveExports() {
     ok &= Resolve(dll, g_api.MessageRelease, "SteamAPI_SteamNetworkingMessage_t_Release");
     ok &= Resolve(dll, g_api.IdentityGetSteamID64, "SteamAPI_SteamNetworkingIdentity_GetSteamID64");
     ok &= Resolve(dll, g_api.InitRelayNetworkAccess, "SteamAPI_ISteamNetworkingUtils_InitRelayNetworkAccess");
+    // FriendsOnly only (optional).
+    Resolve(dll, g_api.GetConnectionInfo, "SteamAPI_ISteamNetworkingSockets_GetConnectionInfo");
+    Resolve(dll, g_api.HasFriend, "SteamAPI_ISteamFriends_HasFriend");
     // Diagnostics only (optional).
     Resolve(dll, g_api.CreateSocketPair, "SteamAPI_ISteamNetworkingSockets_CreateSocketPair");
     Resolve(dll, g_api.GetAuthenticationStatus, "SteamAPI_ISteamNetworkingSockets_GetAuthenticationStatus");
@@ -618,12 +632,17 @@ bool WaitReady(const volatile long* stop, uint32_t timeoutMs, std::string& why) 
     return true;
 }
 
-bool Listen(int maxPeers, std::string& err) {
+bool Listen(int maxPeers, std::string& err, bool friendsOnly) {
     if (!g_ready) {
         err = "Steam not ready";
         return false;
     }
     g_maxPeers = maxPeers;
+    g_friendsOnly = friendsOnly;
+    if (friendsOnly && (!g_api.GetConnectionInfo || !g_api.HasFriend)) {
+        err = "FriendsOnly=1 needs a newer steam_api.dll";
+        return false;
+    }
     if (!g_group) g_group = g_api.CreatePollGroup(g_sockets);
     if (!g_group) {
         err = "CreatePollGroup failed";
@@ -678,6 +697,18 @@ void Poll(std::vector<Event>& out) {
             Log("steamnet: refusing a connection (server full)");
             g_api.CloseConnection(g_sockets, c, 0, "server full", false);
             continue;
+        }
+        if (g_friendsOnly) {
+            const uint64_t who = RemoteSteamId(c);
+            if (!who || !g_api.HasFriend || !g_api.HasFriend(g_friends, who, kFriendFlagImmediate)) {
+                static DWORD saidAt = 0;
+                if (GetTickCount() - saidAt > 5000) {
+                    saidAt = GetTickCount();
+                    Log("steamnet: refusing a connection: not on the friends list (FriendsOnly=1)");
+                }
+                g_api.CloseConnection(g_sockets, c, 0, "friends only", false);
+                continue;
+            }
         }
         const int r = g_api.AcceptConnection(g_sockets, c);
         if (r != kEResultOK) {

@@ -61,7 +61,8 @@ struct Event {
 // Waits until Ready() (the game thread initialises it), at most timeoutMs or until *stop != 0.
 bool WaitReady(const volatile long* stop, uint32_t timeoutMs, std::string& why);
 // Host: P2P listen socket on virtual port 0, accepting up to maxPeers connections.
-bool Listen(int maxPeers, std::string& err);
+// friendsOnly: only the host's Steam friends are accepted ([Net] FriendsOnly=1).
+bool Listen(int maxPeers, std::string& err, bool friendsOnly = false);
 // Client: connect to hostId through the relay network. Returns 0 on failure.
 Conn Connect(uint64_t hostId, std::string& err);
 // Appends connection events and received messages (in that order). Connected comes before the first

@@ -2,13 +2,17 @@
 
 A fan-made multiplayer mod for **BioShock Remastered** on PC (Steam).
 
-**Status: early release (v0.1.2).**
+**Status: early release (v0.1.3).**
+
+**v0.1.3 changes the network protocol: every player needs v0.1.3.** Older versions can't join a v0.1.3 game, and a v0.1.3 copy can't join an older one.
 
 ## What it does
 
 - **Co-op campaign** for 2-4 players: shared enemies, story scenes, doors, pickups and level changes.
-- **PvP**: Free-for-all and Team Deathmatch on campaign maps, with optional bots.
+- **PvP**: Free-for-all and Team Deathmatch on campaign maps for up to 16 players, with optional bots.
 - **Horde**: waves that ramp from melee splicers up to Big Daddies, with an ADAM shop between waves.
+- **Server list**: find games on Steam (friends' and public games) and on your local network, from the game's own **MULTIPLAYER** menu or the **F10** window, and join with one click.
+- **Private games**: a host can set a join password, and a Steam host can accept friends only.
 
 ## Supported game versions
 
@@ -128,6 +132,7 @@ Four players spread across Apollo Square (up to about 14,600 units apart), each 
 ### Multiplayer modes
 
 - Free-for-all, Team Deathmatch and Horde: 67 of 70 map and mode combinations passed.
+- A 16-player Free-for-all (2 players and 14 test clients) ran with every hit and kill counted on every screen, and the host's frame stayed at about 2 ms.
 - Rapture Central Control has no bots or Horde yet.
 - Results matched on every player's screen in these games:
   - Team Deathmatch with 4 players and 2 bots, including a player who joined mid-match;
@@ -135,6 +140,11 @@ Four players spread across Apollo Square (up to about 14,600 units apart), each 
   - Horde with 3 players: kills, scores, per-wave ADAM, shop purchases (kept per player) and revives on wave clear;
   - Horde with players spread 4,000+ units apart: enemies went after every player;
   - a 4th player joining Horde mid-wave, and a late player joining Free-for-all.
+
+### Server list
+
+- Local network games show up on any copy on the same network, and joining from the list works.
+- Steam games show up in the list. Joining a Steam game from the list has so far been confirmed only with two copies on the same Steam account; Steam friends' games still join from the Steam friends list or an invite as before.
 
 ## How it works
 

@@ -24,4 +24,8 @@ void DrawMenu();
 void DrawSessionBanner();
 // The repo URL without "https://" (display text).
 const char* RepoDisplay();
+// Testing aid (coop_cmd.txt, marks the run as a test): "!menu main|host|join|browser|hide" opens the ImGui menu on a
+// page without any OS input; "!menu join <row>" joins row <row> of the server list (as the Join button does);
+// "!menu native main|host|browser" shows the game's own MULTIPLAYER page; "!menu select <row>" selects a native row.
+bool MenuCommand(const char* line);
 }  // namespace coop

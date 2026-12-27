@@ -66,6 +66,7 @@ std::set<std::string> g_done;               // decided sisters (this map)
 // stayed locked to the host: nobody could choose for her again. A lock with no result after 25 s lapses.
 uint64_t NowMs();
 std::map<std::string, uint64_t> g_lockAt;
+constexpr size_t kMaxSisterKeys = 256;  // per map; paths come from the wire
 bool LockedByOther(const std::string& path, int* who = nullptr) {
     auto it = g_lockedBy.find(path);
     if (who) *who = it != g_lockedBy.end() ? it->second : -1;
@@ -349,6 +350,7 @@ void OnLock(uint8_t from, const uint8_t* p, size_t n) {
     ByteReader r(p, n);
     const std::string map = r.str(), path = r.str();
     if (!r.ok || map != g_map) return;
+    if (!g_lockedBy.count(path) && g_lockedBy.size() >= kMaxSisterKeys) return;  // a level has a handful of sisters
     if (!g_lockedBy.count(path) || !g_lockAt.count(path) || NowMs() - g_lockAt[path] > 25000) {
         g_lockedBy[path] = from;
         g_lockAt[path] = NowMs();
@@ -362,6 +364,7 @@ void OnDone(uint8_t from, const uint8_t* p, size_t n) {
     const bool pacified = r.u8() != 0;
     const int adam = r.i32();
     if (!r.ok) return;
+    if (!g_done.count(path) && g_done.size() >= kMaxSisterKeys) return;
     LocalPlayer lp = ReadLocalPlayer();
     g_done.insert(path);
     g_lockedBy[path] = from;

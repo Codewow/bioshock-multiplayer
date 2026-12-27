@@ -64,6 +64,7 @@
 #include "server.h"
 #include "scripthook.h"
 #include "pvpmatch.h"
+#include "player_cap.h"
 
 namespace coop {
 namespace {
@@ -140,6 +141,7 @@ struct Settings {
     int adamShop = 0;       // [Match] HordeAdamShop: 1 = prototype ADAM buys between Horde waves (docs, 2026-12-23)
     int bots = 0;         // [Match] Bots: -1 auto (fill to botFill), 0 off, N bots (FFA/TDM)
     int botFill = 4;      // [Match] BotFill
+    PlayerLimits limits;  // [PvP] MaxPlayers (FFA/TDM), [PvP] HordeMaxPlayers, [Coop] MaxPlayers (player_cap.h)
     int botSkill = 1;     // [Match] BotDifficulty 0 easy, 1 normal, 2 hard
     int botRespawnMs = 3000;  // [PvP] RespawnDelay + RespawnFlyTime
     bool botOmni = true;      // [Match] BotOmniscient: bots see and hunt the nearest human anywhere
@@ -260,6 +262,13 @@ void LoadSettings() {
         fly = static_cast<float>(_wtof(b));
         const float ms = (delay + fly) * 1000.f;
         g_set.botRespawnMs = ms >= 500.f && ms <= 60000.f ? static_cast<int>(ms) : 3000;
+    }
+    {  // Player limits per mode (player_cap.h; the host enforces the one of its current mode at join)
+        const std::wstring ini = ConfigPath();
+        g_set.limits = MakePlayerLimits(static_cast<int>(GetPrivateProfileIntW(L"Coop", L"MaxPlayers", kDefaultCoopPlayers, ini.c_str())),
+                                        static_cast<int>(GetPrivateProfileIntW(L"PvP", L"MaxPlayers", kDefaultPvpPlayers, ini.c_str())),
+                                        static_cast<int>(GetPrivateProfileIntW(L"PvP", L"HordeMaxPlayers", kDefaultHordePlayers, ini.c_str())));
+        Log("pvpmodes: player limits: co-op %d, FFA/TDM %d, Horde %d", g_set.limits.coop, g_set.limits.pvp, g_set.limits.horde);
     }
     {  // [Horde] stuck-enemy rescue and last-enemy markers
         const std::wstring ini = ConfigPath();
@@ -2175,10 +2184,13 @@ int HumansPresent() {
     return n;
 }
 
+int HostJoinLimitFwd();
 int DesiredBots() {
     if (g_round.mode != kFfa && g_round.mode != kTdm) return 0;
-    int n = g_set.bots < 0 ? g_set.botFill - HumansPresent() : g_set.bots;
-    return n < 0 ? 0 : n > kBotMax ? kBotMax : n;
+    const int humans = HumansPresent();
+    int n = g_set.bots < 0 ? g_set.botFill - humans : g_set.bots;
+    n = n < 0 ? 0 : n > kBotMax ? kBotMax : n;
+    return BotsAllowed(n, humans, HostJoinLimitFwd());  // players + bots stay within the mode's player limit
 }
 
 // ForceDestroyPawn (controller first, bNoDelete / Role fixed, Destroy again). If it is still there it
@@ -3664,6 +3676,22 @@ void EnsureReticleHook() {
     Log("pvpmodes: reticle: watching %s (friendly players never become the aim target)", ObjectPath(f).c_str());
 }
 
+// The player limit of the mode this host is in: the running round's mode, else a match start under way (pvpmatch),
+// else the configured [PvP] Mode (a PvP server waiting on the menu), else co-op.
+uint8_t HostSessionMode() {
+    if (g_round.mode != kOff) return g_round.mode;
+    const int starting = PvpMatchStartingMode();
+    if (starting >= kFfa && starting <= kHorde) return static_cast<uint8_t>(starting);
+    return g_set.mode;
+}
+int HostJoinLimit() {
+    const uint8_t m = HostSessionMode();
+    const SessionKind k = m == kFfa ? SessionKind::Ffa : m == kTdm ? SessionKind::Tdm : m == kHorde ? SessionKind::Horde
+                                                                                                     : SessionKind::Coop;
+    return PlayerLimitFor(k, g_set.limits);
+}
+int HostJoinLimitFwd() { return HostJoinLimit(); }
+
 void ModesFrame(float /*dt*/) {
     EnsureReticleHook();
     PERF_SCOPE("pvpmodes");
@@ -3671,6 +3699,15 @@ void ModesFrame(float /*dt*/) {
     EnforcePvpHealth();
     AdamShopFrame();
     EnforceCountdownHold();
+    if (IsHost()) {
+        const int lim = HostJoinLimit();
+        static int s_said = 0;
+        if (lim != s_said) {
+            Log("pvpmodes: join limit %d players (%s)", lim, kModeName[HostSessionMode() < kModes ? HostSessionMode() : 0]);
+            s_said = lim;
+        }
+        SetJoinLimit(lim);
+    }
     const DWORD now = GetTickCount();
     PvpPopupGuard(now);
     static DWORD lastNames = 0, lastRound = 0, lastTable = 0, lastUi = 0;
@@ -3720,40 +3757,61 @@ std::string Clock(DWORD ms) {
     return b;
 }
 
-const char* PlaceText(int place) {
-    static const char* const k[] = {"", "1st", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th", "9th", "10th", "11th", "12th"};
-    return place >= 1 && place <= 12 ? k[place] : "-";
+std::string PlaceText(int place) { return OrdinalText(place); }
+
+// Up to kBoardRowsPerColumn rows in one column; more (FFA/TDM with up to 16 players + bots) go into balanced columns
+// side by side, so the results window stays on screen at 1080p with the 1.4x font. TDM with more rows: the two
+// teams side by side.
+constexpr int kBoardRowsPerColumn = 10;
+
+void DrawRow(const UiRow& row, const Round& r, const ImVec4& teamCol) {
+    const ImVec4 c = row.me ? ImVec4(1.f, 0.85f, 0.3f, 1.f) : teamCol;
+    if (r.mode == kHorde)
+        ImGui::TextColored(c, "%-23s %3d / %d%s", row.name.c_str(), row.kills, row.deaths, row.dead ? "  (down)" : "");
+    else if (r.mode == kTdm)
+        ImGui::TextColored(c, "   %s%-4s %-20s %3d / %d%s", row.tied ? "=" : " ", PlaceText(row.place).c_str(), row.name.c_str(),
+                           row.kills, row.deaths, row.dead ? "  (down)" : "");
+    else
+        ImGui::TextColored(c, "%s%-4s %-23s %3d / %d", row.tied ? "=" : " ", PlaceText(row.place).c_str(), row.name.c_str(),
+                           row.kills, row.deaths);
 }
 
 void DrawScoreboard(const Ui& u) {
     const Round& r = u.round;
+    const float gap = ImGui::GetFontSize() * 2.f;
     if (r.mode == kTdm) {
         // Teams in placement order (the leading team first; equal scores: both 1st, Red first).
         const uint8_t first = r.teamScore[1] > r.teamScore[0] ? 1 : 0;
+        const bool sideBySide = static_cast<int>(u.rows.size()) > kBoardRowsPerColumn;
+        bool firstTeam = true;
         for (uint8_t t : {first, static_cast<uint8_t>(1 - first)}) {
+            if (sideBySide && !firstTeam) ImGui::SameLine(0.f, gap);
+            if (sideBySide) ImGui::BeginGroup();
+            firstTeam = false;
             const int place = r.teamScore[t] >= r.teamScore[1 - t] ? 1 : 2;
-            ImGui::TextColored(TeamCol(t), "%s%s  %s  %d", r.teamScore[0] == r.teamScore[1] ? "=" : "", PlaceText(place),
+            ImGui::TextColored(TeamCol(t), "%s%s  %s  %d", r.teamScore[0] == r.teamScore[1] ? "=" : "", PlaceText(place).c_str(),
                                kTeamName[t], r.teamScore[t]);
-            for (auto& row : u.rows) {
-                if (row.team != t) continue;
-                ImGui::TextColored(row.me ? ImVec4(1.f, 0.85f, 0.3f, 1.f) : TeamCol(t), "   %s%-4s %-20s %3d / %d%s",
-                                   row.tied ? "=" : " ", PlaceText(row.place), row.name.c_str(), row.kills, row.deaths,
-                                   row.dead ? "  (down)" : "");
-            }
+            for (auto& row : u.rows)
+                if (row.team == t) DrawRow(row, r, TeamCol(t));
+            if (sideBySide) ImGui::EndGroup();
         }
         return;
     }
-    if (r.mode == kHorde) ImGui::TextDisabled("%-23s kills / deaths", "player");
-    else ImGui::TextDisabled("      %-23s kills / deaths", "player");
-    for (auto& row : u.rows) {
-        const ImVec4 c = row.me ? ImVec4(1.f, 0.85f, 0.3f, 1.f) : ImVec4(0.92f, 0.92f, 0.92f, 1.f);
-        if (r.mode == kHorde)
-            ImGui::TextColored(c, "%-23s %3d / %d%s", row.name.c_str(), row.kills, row.deaths, row.dead ? "  (down)" : "");
-        else
-            ImGui::TextColored(c, "%s%-4s %-23s %3d / %d", row.tied ? "=" : " ", PlaceText(row.place), row.name.c_str(), row.kills,
-                               row.deaths);
+    if (u.rows.empty()) {
+        ImGui::TextDisabled("no players");
+        return;
     }
-    if (u.rows.empty()) ImGui::TextDisabled("no players");
+    const BoardLayout lay = ScoreboardLayout(static_cast<int>(u.rows.size()), kBoardRowsPerColumn);
+    const ImVec4 plain(0.92f, 0.92f, 0.92f, 1.f);
+    for (int col = 0; col < lay.columns; ++col) {
+        if (col) ImGui::SameLine(0.f, gap);
+        if (lay.columns > 1) ImGui::BeginGroup();
+        if (r.mode == kHorde) ImGui::TextDisabled("%-23s kills / deaths", "player");
+        else ImGui::TextDisabled("      %-23s kills / deaths", "player");
+        const size_t from = static_cast<size_t>(col) * lay.rowsPerColumn;
+        for (size_t i = from; i < u.rows.size() && i < from + lay.rowsPerColumn; ++i) DrawRow(u.rows[i], r, plain);
+        if (lay.columns > 1) ImGui::EndGroup();
+    }
 }
 
 // Big centred text (countdown numbers, wave banners). sizeFrac: share of HudBigSize(); y: top edge as a share of the screen height.
@@ -4209,6 +4267,11 @@ int PvpModesLoadoutMode() {
     return g_round.mode;
 }
 int PvpModesStateCode() { return g_round.state; }
+void PvpModesListingRules(int* killLimit, int* timeLimitMin, bool* friendlyFire) {
+    if (killLimit) *killLimit = g_set.killLimit;
+    if (timeLimitMin) *timeLimitMin = g_set.timeLimitMin;
+    if (friendlyFire) *friendlyFire = g_set.friendlyFire;
+}
 uint8_t PvpModesTeamOf(uint8_t id) {
     if (g_round.mode != kTdm) return kNone;
     auto it = g_players.find(id);

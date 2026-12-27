@@ -10,6 +10,8 @@ enum class NetTransport { Enet, Steam };
 
 // The public project page (README, releases, issues). One constant; coop.ini [General] RepoUrl may override it.
 constexpr const char* kRepoUrl = "https://github.com/Codewow/bioshock-multiplayer";
+// Mod version shown in server listings (README "early release (v0.1.0)").
+constexpr const char* kModVersion = "0.1.3";
 
 struct Config {
     std::string repoUrl = kRepoUrl;
@@ -54,6 +56,11 @@ struct Config {
     // -coopjoinsteam=<id> (sets Mode=join + Transport=steam; Steam appends it when a friend uses
     // "Join Game", see the rich presence "connect" value in steamnet.cpp).
     uint64_t steamHost = 0;
+    // [Net] Password=... or -cooppassword=...: a host with one accepts only players who give the same password; a
+    // player joining uses it for the host. Empty = no password. Sent as a hash, not as text.
+    std::string joinPassword;
+    // [Net] FriendsOnly=1 (host, Steam transport): only the host's Steam friends may connect.
+    bool friendsOnly = false;
 
     // [Net] PvP=1 or -cooppvp: players can damage each other (the host decides; sent to clients).
     bool pvp = false;

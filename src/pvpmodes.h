@@ -42,6 +42,8 @@ uint8_t PvpModesTeamOf(uint8_t id);  // TDM team 0/1; 0xFF if none or not TDM
 // travel); 0 when the mode is off or the round is idle.
 int PvpModesLoadoutMode();
 int PvpModesStateCode();  // 0 idle, 1 warmup, 2 countdown, 3 match, 4 results, 5 travel
+// Server list (browser.cpp): the FFA/TDM round rules shown in a listing.
+void PvpModesListingRules(int* killLimit, int* timeLimitMin, bool* friendlyFire);
 
 // ---- bots (FFA/TDM fill, host-run Splicers; see the bots section of pvpmodes.cpp) ---------------------
 // FFA/TDM damage table: one damage number per hit for players and bots (see pvpmodes.cpp).

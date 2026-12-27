@@ -19,6 +19,7 @@
 #include "log.h"
 #include "perf.h"
 #include "sigscan.h"
+#include "wire_policy.h"
 
 namespace coop {
 namespace {
@@ -521,6 +522,7 @@ int FindPropertyOffset(const void* obj, const char* propertyName) {
             break;
         }
     }
+    if (result < 0) CapMap(cache, 50000);  // names a peer sent may miss: keep the cache bounded
     cache[key] = result;
     fast[fk] = Fast{propertyName, key.second, result};
     return result;
@@ -686,13 +688,23 @@ std::string ObjectPath(const void* obj) {
 
 void* FindObjectByPath(const std::string& path) {
     if (!g_gobjects || path.empty()) return nullptr;
+    const uint8_t peer = g_lookupPeer;
+    const uint32_t now = peer == 0xFF ? 0 : GetTickCount();
+    if (peer != 0xFF && LookupMissBudget().Over(peer, now)) {
+        static RejectLog said;
+        uint32_t n = 0;
+        if (said.Note(peer, now, n)) Log("net: player %u: %u object lookups skipped (too many unknown paths this second)", peer, n);
+        return nullptr;
+    }
     // Match the object's own name first (cheap), then the full path.
     const size_t dot = path.find_last_of('.');
     const std::string leaf = dot == std::string::npos ? path : path.substr(dot + 1);
     // Audit 2026-12-27: NameOfAddr built a name string for every object (20-50 ms a call, on every remote use, hack,
     // knock and grenade message): the snapshot and a per-FName prefix test now skip the objects whose name cannot be
     // the leaf (same result).
-    return FindObjectByPathFast(path, leaf);
+    void* found = FindObjectByPathFast(path, leaf);
+    if (!found && peer != 0xFF) LookupMissBudget().Charge(peer, now);
+    return found;
 }
 
 namespace {
@@ -1761,6 +1773,7 @@ void* FindPropertyObject(const void* obj, const char* propertyName) {
             break;
         }
     }
+    if (!found) CapMap(cache, 50000);  // names a peer sent may miss: keep the cache bounded
     cache[key] = found;
     return reinterpret_cast<void*>(found);
 }

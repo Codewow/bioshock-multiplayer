@@ -59,6 +59,7 @@
 #include "rep.h"      // M9 enemy replication: host paths of replicas, damage scope, authority
 #include "scaling.h"  // difficulty scaling: PlayerDamageScale (see PreDamage / OnPuppetHit)
 #include "scripthook.h"
+#include "wire_policy.h"
 
 namespace coop {
 namespace {
@@ -315,6 +316,7 @@ void* ResolvePath(const std::string& path) {
     }
     void* o = FindObjectByPath(path);
     if (o && Deleted(o)) o = nullptr;
+    if (it == g_pathCache.end()) CapMap(g_pathCache, 8192);  // paths come from the wire
     g_pathCache[path] = PathEntry{o, now};
     return o;
 }
@@ -477,6 +479,8 @@ struct Reader {
             s.type = get<uint8_t>();
             s.amount = get<float>();
             s.chance = get<float>();
+            // Only the engine's stimulus types, and real numbers (indexes and damage maths use them).
+            if (s.type >= kWireStimTypes || !std::isfinite(s.amount) || !std::isfinite(s.chance)) continue;
             v.push_back(s);
         }
         return v;
@@ -642,25 +646,27 @@ void ApplyHit(const HitMsg& m, int from) {
         m.atten, damager ? ObjectName(damager).c_str() : "None", how, ok, before, Health(lp.pawn));
 }
 
-void ApplyKill(const KillMsg& k, uint8_t from) {
+// Returns true if this copy killed the enemy now; `enemy` = the enemy it names here (nullptr if none).
+bool ApplyKill(const KillMsg& k, uint8_t from, void** enemy = nullptr) {
     LocalPlayer lp = ReadLocalPlayer();
-    if (!lp.pawn) return;
+    if (!lp.pawn) return false;
     void* obj = ResolvePath(k.path);
     if (!obj || !IsEnemyPawn(obj) || ClassName(obj) != k.cls) {
         Log("ai: kill from player %u: %s (%s) not here%s", from, k.path.c_str(), k.cls.c_str(),
             obj ? " (different object with that path)" : "");
-        return;
+        return false;
     }
+    if (enemy) *enemy = obj;
     const float hp = Health(obj);
     if (hp <= 0.f || Deleted(obj)) {  // idempotent: combat.cpp may already have killed it
         Log("ai: kill from player %u: %s already dead here", from, k.path.c_str());
-        return;
+        return false;
     }
     const float d = Dist(Loc(obj), k.loc);
     if (d > kKillMaxDist) {
         Log("ai: kill from player %u: %s is %.0f uu from where it died there; refusing (likely a different spawn)",
             from, k.path.c_str(), d);
-        return;
+        return false;
     }
     void* damager = nullptr;
     if (k.killerPlayer != 255) {
@@ -701,6 +707,7 @@ void ApplyKill(const KillMsg& k, uint8_t from) {
     Log("ai: kill from player %u: %s (%s) set '%s' killer %s -> %d, health %.1f -> %.1f%s", from, k.path.c_str(),
         k.cls.c_str(), k.setName.c_str(), damager ? ObjectName(damager).c_str() : "None", ok, hp, after,
         after > 0.f ? "  STILL ALIVE" : "");
+    return true;
 }
 
 void OnHitMsg(uint8_t from, const uint8_t* p, size_t n) {
@@ -722,8 +729,22 @@ void OnKillMsg(uint8_t from, const uint8_t* p, size_t n) {
         Log("ai: bad kill message from player %u", from);
         return;
     }
-    if (k.killerPlayer != 255) PvpModesOnAiKill(k.killerPlayer);
-    ApplyKill(k, from);
+    void* enemy = nullptr;
+    const bool killedHere = ApplyKill(k, from, &enemy);
+    // Horde kill credit (host): only for the sender itself, and only for an enemy this copy saw it fight: alive here
+    // until this kill, or damaged by that player in the last 15 s (combat.cpp's own record, not the message).
+    if (k.killerPlayer != 255) {
+        const bool credit = k.killerPlayer == from && enemy && (killedHere || CombatDamagedRecently(enemy, from, 15000));
+        if (credit) {
+            PvpModesOnAiKill(k.killerPlayer);
+        } else if (IsHost()) {
+            static RejectLog rejects;
+            uint32_t cnt = 0;
+            if (rejects.Note(from, GetTickCount(), cnt))
+                Log("ai: no kill credit for %u claim(s) from player %u (credit for player %u, enemy %s)", cnt, from, k.killerPlayer,
+                    enemy ? "not fought by that player here" : "not here");
+        }
+    }
 }
 void OnHealthMsg(uint8_t from, const uint8_t* p, size_t n) {
     if (n < 5 || p[0] != kWire) return;

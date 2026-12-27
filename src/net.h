@@ -7,7 +7,7 @@
 
 namespace coop {
 // Wire protocol version; bump on any message layout change.
-constexpr uint16_t kProtocolVersion = 2;
+constexpr uint16_t kProtocolVersion = 3;  // 3 (2026-12-27): host -> client state batches (statebatch.h), up to 16 players
 
 struct PlayerState {
     uint8_t id = 0;  // 0 = host, 1.. = clients (assigned by host)
@@ -49,6 +49,8 @@ bool StartNetRuntime(NetMode mode, const std::string& address, int port, const s
 // Same, also choosing the transport. Steam: clients connect to steamHost (64-bit SteamID; 0 keeps
 // the current one); address/port are kept for ENet. If Steam networking is unavailable the net
 // thread falls back to ENet and says so in NetStatus::transport.
+// The join password the next StartNetRuntimeTransport applies ([Net] Password; set from the menu).
+void SetNextNetPassword(const std::string& password);
 bool StartNetRuntimeTransport(NetMode mode, NetTransport transport, uint64_t steamHost, const std::string& address,
                               int port, const std::string& name);
 
@@ -79,12 +81,19 @@ constexpr uint8_t kToAll = 255;   // every other player
 constexpr uint8_t kToHost = 0;    // player 0 is always the host
 using MsgHandler = void (*)(uint8_t fromPlayer, const uint8_t* payload, size_t len);
 void RegisterMsgHandler(uint8_t type, MsgHandler handler);
+// Host: a client-to-client message of this type that the host relays also goes to the host's own handler (with
+// the sender's id), so the host keeps its own record (PvP hits, for kill credit).
+void ObserveRelayedMsg(uint8_t type);
 void MarkMsgTravelFragile(uint8_t type);  // dropped during the travel freeze (see TravelFrozen)
 // Any thread. Sends payload (<= 1000 bytes) to `to` (kToAll, kToHost or a player id). The host
 // relays client-to-client messages. Never delivered back to the sender.
 void SendMsg(uint8_t type, const void* payload, size_t len, uint8_t to = kToAll, bool reliable = true);
 // Game thread, once per frame: runs handlers for received module messages.
 void PumpNetMessages();
+// Host: players allowed in the session for the current mode (player_cap.h; pvpmodes sets it every frame). A joiner
+// over it is rejected with "server full (N/N players)". Any thread.
+void SetJoinLimit(int players);
+int JoinLimit();
 bool IsHost();          // true when hosting (or when net is off: the local game is authoritative)
 bool IsNetActive();     // hosting, or connected to a host
 uint8_t LocalPlayerId();

@@ -61,6 +61,7 @@
 #include "pvpmodes.h"
 #include "scripthook.h"
 #include "server.h"
+#include "worldsync.h"
 
 namespace coop {
 namespace {
@@ -1413,6 +1414,11 @@ std::string LoadoutSerialize(void* pawn) {
     return o;
 }
 
+namespace {
+int ClampCount(int v, int hi) { return v < 0 ? 0 : v > hi ? hi : v; }
+float ClampStat(float v, float lo, float hi) { return !(v == v) ? lo : v < lo ? lo : v > hi ? hi : v; }
+}  // namespace
+
 bool LoadoutApplySerialized(const std::string& text, std::string& report) {
     LocalPlayer lp = ReadLocalPlayer();
     if (!lp.pawn) {
@@ -1438,36 +1444,45 @@ bool LoadoutApplySerialized(const std::string& text, std::string& report) {
         if (kind == 'W' && tok.size() == 6) {
             WeaponSnap w;
             w.cls = tok[0];
-            w.rounds = atoi(tok[1].c_str());
-            w.statPoints = atoi(tok[2].c_str());
+            void* wc = ClassByName(w.cls, lp.pawn);
+            if (!wc || !ClassIsChildOf(wc, "Weapon")) {
+                bad.push_back("weapon class " + w.cls);
+                continue;
+            }
+            w.rounds = ClampCount(atoi(tok[1].c_str()), 1000);
+            w.statPoints = ClampCount(atoi(tok[2].c_str()), 64);
             w.ammoSel = tok[3] != "None" ? ClassByName(tok[3], lp.pawn) : nullptr;
+            if (w.ammoSel && !ClassIsChildOf(w.ammoSel, "Ammunition")) w.ammoSel = nullptr;
             if (tok[4] != "-")
                 for (auto& kv : SplitOn(tok[4], ',')) {
                     const size_t col = kv.rfind(':');
                     FNameValue n;
-                    if (col != std::string::npos && NameIn(kv.substr(0, col), n)) w.stats.push_back({n, atoi(kv.c_str() + col + 1)});
+                    if (col != std::string::npos && NameIn(kv.substr(0, col), n) && w.stats.size() < 16)
+                        w.stats.push_back({n, ClampCount(atoi(kv.c_str() + col + 1), 16)});
                 }
             if (tok[5] != "-")
                 for (auto& kv : SplitOn(tok[5], ',')) {
                     const size_t col = kv.rfind(':');
-                    if (col != std::string::npos && col + 1 < kv.size()) w.attach.push_back({kv.substr(0, col), kv[col + 1] == '1'});
+                    if (col != std::string::npos && col + 1 < kv.size() && w.attach.size() < 16)
+                        w.attach.push_back({kv.substr(0, col), kv[col + 1] == '1'});
                 }
-            s.weapons.push_back(w);
+            if (s.weapons.size() < 32) s.weapons.push_back(w);
         } else if (kind == 'H') {
             s.active = rest;
         } else if (kind == 'I' && tok.size() == 2) {
+            // Inventory stacks hold Item classes only (ItemStack.ItemClass is class<Item>).
             void* cls = ClassByName(tok[0], lp.pawn);
-            if (cls) s.items[cls] += atoi(tok[1].c_str());
+            if (cls && ClassIsChildOf(cls, "Item") && s.items.size() < 128) s.items[cls] = ClampCount(s.items[cls] + ClampCount(atoi(tok[1].c_str()), 9999), 9999);
             else bad.push_back("item class " + tok[0]);
         } else if (kind == 'A') {
             FNameValue n;
-            if (NameIn(rest, n)) s.available.push_back(n);
+            if (NameIn(rest, n) && s.available.size() < 64) s.available.push_back(n);
             else bad.push_back("plasmid name " + rest);
         } else if (kind == 'T' && tok.size() == 8) {
             const int ti = atoi(tok[0].c_str());
             if (ti >= 1 && ti < 5) {
                 s.tracks.ok = true;
-                s.tracks.unlocked[ti] = atoi(tok[1].c_str());
+                s.tracks.unlocked[ti] = ClampCount(atoi(tok[1].c_str()), 6);
                 for (int k = 0; k < 6; ++k)
                     if (!NameIn(tok[2 + k], s.tracks.eq[ti][k])) bad.push_back("track name " + tok[2 + k]);
             }
@@ -1475,15 +1490,15 @@ bool LoadoutApplySerialized(const std::string& text, std::string& report) {
             s.trackFlags = static_cast<uint32_t>(strtoul(rest.c_str(), nullptr, 10));
             s.haveTrackFlags = true;
         } else if (kind == 'E') {
-            s.eve = static_cast<float>(atof(rest.c_str()));
+            s.eve = ClampStat(static_cast<float>(atof(rest.c_str())), 0.f, 10000.f);
         } else if (kind == 'C') {
-            s.credits = atoi(rest.c_str());
+            s.credits = ClampCount(atoi(rest.c_str()), 100000);
         } else if (kind == 'D') {
-            s.adam = atoi(rest.c_str());
+            s.adam = ClampCount(atoi(rest.c_str()), 1000000);
         } else if (kind == 'P' && tok.size() == 3) {
-            hp = static_cast<float>(atof(tok[0].c_str()));
-            maxHp = static_cast<float>(atof(tok[1].c_str()));
-            maxEve = static_cast<float>(atof(tok[2].c_str()));
+            hp = ClampStat(static_cast<float>(atof(tok[0].c_str())), -1.f, 10000.f);
+            maxHp = ClampStat(static_cast<float>(atof(tok[1].c_str())), -1.f, 10000.f);
+            maxEve = ClampStat(static_cast<float>(atof(tok[2].c_str())), -1.f, 10000.f);
         }
     }
     s.modsOk = false;  // upgrade mods: the travelled pawn keeps its own

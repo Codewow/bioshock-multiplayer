@@ -43,4 +43,92 @@ BudgetVerdict ChargeBudget(PeerBudget& b, uint32_t nowMs, size_t len);
 std::string CleanPeerText(const std::string& s, size_t maxBytes);
 // A player name from the wire (HelloMsg/StateMsg name[24]): CleanPeerText, then `<>&` removed (menu markup).
 std::string CleanPlayerName(const char* name, size_t n);
+// Text for a row of the game's own (Flash) menu: `<`, `>` and `&` removed, control characters become spaces;
+// spacing is kept (rows indent with spaces).
+std::string PlainMenuText(const std::string& s);
+
+// A level change URL from the wire: "Map[#StartLabel][?TRAVEL][?quiet]" only (map and label: letters, digits, - _),
+// never Entry, None or an empty map. Other URL options are refused.
+bool SaneTravelUrl(const std::string& url);
+
+// Maps keyed by peer-sent strings stay bounded: past `cap` entries the map is emptied (they are only caches or
+// de-duplication stamps, rebuilt on demand).
+template <typename Map>
+inline void CapMap(Map& m, size_t cap) {
+    if (m.size() >= cap) m.clear();
+}
+
+// The part of a save-slot path after the slot folder (as the game builds it from names inside a received save):
+// relative, no drive or stream (':'), no '.'/'..' style parts, no characters Windows forbids except the wildcards
+// a folder listing uses.
+bool SafeSlotTail(const wchar_t* tail);
+
+// Object lookups by a path a peer sent that find nothing (each one searches the level's objects): a budget per peer.
+// net.cpp sets g_lookupPeer while a message handler runs (0xFF = none, 0 = the host, which is not budgeted); over the
+// budget, that peer's further lookups in the same second return nothing without a search.
+extern uint8_t g_lookupPeer;
+constexpr uint32_t kLookupMissesPerSec = 400;  // a level change burst is < 100
+struct MissBudget {
+    uint32_t windowStart[256] = {};
+    uint32_t misses[256] = {};
+    bool Over(uint8_t peer, uint32_t nowMs) const;      // this peer's lookups are skipped now
+    void Charge(uint8_t peer, uint32_t nowMs);          // a lookup for this peer found nothing
+};
+MissBudget& LookupMissBudget();
+
+// Join password: the Hello carries this tag, never the text (0 = no password). Not a strong secret: it keeps
+// strangers out of a listed game, it does not protect anything valuable.
+uint64_t JoinPasswordTag(const std::string& password);
+// A received save file: the game's save container header ("RGMH") and a size a save can have.
+constexpr uint32_t kMinSaveFile = 64;
+bool LooksLikeSaveFile(const uint8_t* data, size_t size, size_t maxSize);
+
+// Rejected claims are logged once per peer every few seconds with a count, never per message.
+struct RejectLog {
+    uint32_t lastMs[256] = {};
+    uint32_t count[256] = {};
+    // True when this rejection should be logged now; `pending` = rejections since the last logged one (incl. this).
+    bool Note(uint8_t peer, uint32_t nowMs, uint32_t& pending, uint32_t everyMs = 5000);
+};
+
+// ---- PvP hit checks (host, before a hit goes to its victim) ----
+constexpr int kWireStimTypes = 38;            // Engine DamageStimulusType values (re/m5_ai_damage.md)
+constexpr float kMaxStimAmount = 5000.f;  // per stimulus (crossbow bolts: ~560 seen)
+constexpr float kMaxHitTotal = 8000.f;    // all stimuli of one hit
+constexpr float kMeleeReach = 700.f;      // attacker to victim (uu), with lag and lunges
+constexpr float kMaxHitRange = 25000.f;   // any hit (uu)
+constexpr uint32_t kDeadGraceMs = 5000;   // projectiles still landing after the shooter died
+constexpr uint32_t kMaxHitsPerSec = 40;   // one attacker on one victim (shotgun pellets, thrower ticks)
+constexpr uint32_t kMaxBigHitsPerSec = 4; // hits over kBigHit
+constexpr float kBigHit = 300.f;
+struct HitFacts {
+    bool melee = false;
+    bool attackerKnown = false;  // the host has a position for the attacker
+    bool sameMap = true;
+    float distance = 0.f;        // attacker to victim
+    uint32_t attackerDeadMs = 0; // how long the attacker has been dead (0 = alive)
+    int nStim = 0;
+    const uint8_t* stimType = nullptr;
+    const float* stimAmount = nullptr;
+    const float* stimChance = nullptr;
+    float simpleAmount = 0.f, simpleChance = 1.f;
+    uint8_t simpleType = 0;
+    bool simple = false;
+    float crit = 0.f, atten = 1.f;
+};
+// nullptr = plausible, else why not.
+const char* CheckPvpHit(const HitFacts& f);
+// Fire-rate window for one attacker -> victim pair.
+struct HitRate {
+    uint32_t windowStart = 0, hits = 0, bigHits = 0;
+};
+bool ChargeHitRate(HitRate& r, uint32_t nowMs, float total);  // false = over the cap
+// Total damage of a hit (for ChargeHitRate), 0 for bad numbers.
+float HitTotal(const HitFacts& f);
+
+// ---- co-op damage claims (cheap clamps; the user accepts co-op cheating, only impossible values go) ----
+constexpr float kMaxCoopDelta = 20000.f;    // health one damage message may take (bosses have a few thousand)
+constexpr float kCoopClaimRange = 30000.f;  // claimant to the enemy it damaged or killed (uu)
+constexpr float kCoopMeleeRange = 1500.f;  // melee lunges and position lag
+bool PlausibleCoopDamage(float delta, float crit, float atten, int hits);
 }  // namespace coop

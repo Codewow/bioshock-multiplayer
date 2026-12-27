@@ -120,3 +120,170 @@ std::string CleanPlayerName(const char* name, size_t n) {
     return CleanPeerText(s, 23);
 }
 }  // namespace coop
+
+namespace coop {
+std::string PlainMenuText(const std::string& s) {
+    std::string r;
+    r.reserve(s.size());
+    for (char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c == '<' || c == '>' || c == '&') continue;
+        r += (c < 0x20 || c == 0x7F) ? ' ' : ch;
+    }
+    return r;
+}
+}  // namespace coop
+
+#include <cctype>
+#include <cmath>
+
+namespace coop {
+namespace {
+bool IdentChar(char c) { return isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_'; }
+bool Finite(float v) { return std::isfinite(v) != 0; }
+}  // namespace
+
+bool SaneTravelUrl(const std::string& url) {
+    if (url.empty() || url.size() > 200) return false;
+    size_t i = 0;
+    while (i < url.size() && IdentChar(url[i])) ++i;
+    std::string map = url.substr(0, i);
+    for (auto& c : map) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (map.empty() || map == "none" || map.rfind("entry", 0) == 0) return false;
+    if (i < url.size() && url[i] == '#') {
+        const size_t s = ++i;
+        while (i < url.size() && IdentChar(url[i])) ++i;
+        if (i == s) return false;
+    }
+    while (i < url.size()) {
+        if (url[i] != '?') return false;
+        const size_t s = ++i;
+        while (i < url.size() && IdentChar(url[i])) ++i;
+        std::string opt = url.substr(s, i - s);
+        for (auto& c : opt) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        if (opt != "travel" && opt != "quiet") return false;
+    }
+    return true;
+}
+
+bool RejectLog::Note(uint8_t peer, uint32_t nowMs, uint32_t& pending, uint32_t everyMs) {
+    ++count[peer];
+    if (lastMs[peer] && nowMs - lastMs[peer] < everyMs) return false;
+    lastMs[peer] = nowMs ? nowMs : 1;
+    pending = count[peer];
+    count[peer] = 0;
+    return true;
+}
+
+float HitTotal(const HitFacts& f) {
+    if (f.simple) return Finite(f.simpleAmount) && f.simpleAmount > 0.f ? f.simpleAmount : 0.f;
+    float t = 0.f;
+    for (int i = 0; i < f.nStim; ++i)
+        if (Finite(f.stimAmount[i]) && f.stimAmount[i] > 0.f) t += f.stimAmount[i];
+    return t;
+}
+
+const char* CheckPvpHit(const HitFacts& f) {
+    if (!Finite(f.crit) || f.crit < 0.f || f.crit > 10.f) return "crit out of range";
+    if (!Finite(f.atten) || f.atten < 0.f || f.atten > 10.f) return "attenuation out of range";
+    if (f.simple) {
+        if (f.simpleType >= kWireStimTypes) return "stimulus type out of range";
+        if (!Finite(f.simpleAmount) || f.simpleAmount < 0.f || f.simpleAmount > kMaxStimAmount) return "damage over the cap";
+        if (!Finite(f.simpleChance) || f.simpleChance < 0.f || f.simpleChance > 100.f) return "chance out of range";
+    } else {
+        if (f.nStim < 0 || f.nStim > 8) return "too many stimuli";
+        float total = 0.f;
+        for (int i = 0; i < f.nStim; ++i) {
+            if (f.stimType[i] >= kWireStimTypes) return "stimulus type out of range";
+            const float a = f.stimAmount[i], c = f.stimChance[i];
+            if (!Finite(a) || a < 0.f || a > kMaxStimAmount) return "damage over the cap";
+            if (!Finite(c) || c < 0.f || c > 100.f) return "chance out of range";
+            total += a;
+        }
+        if (total > kMaxHitTotal) return "damage over the cap";
+    }
+    if (!f.sameMap) return "attacker on another map";
+    if (f.attackerDeadMs > kDeadGraceMs) return "attacker dead";
+    if (f.attackerKnown) {
+        if (!Finite(f.distance) || f.distance > kMaxHitRange) return "out of range";
+        if (f.melee && f.distance > kMeleeReach) return "melee out of reach";
+    }
+    return nullptr;
+}
+
+bool ChargeHitRate(HitRate& r, uint32_t nowMs, float total) {
+    if (nowMs - r.windowStart >= 1000) {
+        r.windowStart = nowMs;
+        r.hits = r.bigHits = 0;
+    }
+    ++r.hits;
+    if (total > kBigHit) ++r.bigHits;
+    return r.hits <= kMaxHitsPerSec && r.bigHits <= kMaxBigHitsPerSec;
+}
+
+bool PlausibleCoopDamage(float delta, float crit, float atten, int hits) {
+    return Finite(delta) && delta >= 0.f && delta <= kMaxCoopDelta && Finite(crit) && crit >= 0.f && crit <= 10.f &&
+           Finite(atten) && atten >= 0.f && atten <= 10.f && hits >= 0 && hits <= 64;
+}
+}  // namespace coop
+
+namespace coop {
+bool SafeSlotTail(const wchar_t* tail) {
+    if (!tail) return false;
+    size_t segStart = 0, i = 0;
+    bool onlyDots = true;
+    for (;; ++i) {
+        const wchar_t c = tail[i];
+        if (i > 1024) return false;
+        if (c == 0 || c == L'\\' || c == L'/') {
+            const size_t len = i - segStart;
+            if (len && onlyDots) return false;  // ".", "..", ". ." resolve to a parent or the same folder
+            if (c == 0) return true;
+            if (i == 0) return false;           // starts at a root
+            segStart = i + 1;
+            onlyDots = true;
+            continue;
+        }
+        if (c < 0x20 || c == L':' || c == L'<' || c == L'>' || c == L'|' || c == L'"') return false;
+        if (c != L'.' && c != L' ') onlyDots = false;
+    }
+}
+
+bool LooksLikeSaveFile(const uint8_t* data, size_t size, size_t maxSize) {
+    return data && size >= kMinSaveFile && size <= maxSize && data[0] == 'R' && data[1] == 'G' && data[2] == 'M' && data[3] == 'H';
+}
+}  // namespace coop
+
+namespace coop {
+uint8_t g_lookupPeer = 0xFF;
+
+bool MissBudget::Over(uint8_t peer, uint32_t nowMs) const {
+    if (peer == 0 || peer == 0xFF) return false;
+    return nowMs - windowStart[peer] < 1000 && misses[peer] >= kLookupMissesPerSec;
+}
+void MissBudget::Charge(uint8_t peer, uint32_t nowMs) {
+    if (peer == 0 || peer == 0xFF) return;
+    if (nowMs - windowStart[peer] >= 1000) {
+        windowStart[peer] = nowMs;
+        misses[peer] = 0;
+    }
+    ++misses[peer];
+}
+MissBudget& LookupMissBudget() {
+    static MissBudget b;
+    return b;
+}
+}  // namespace coop
+
+namespace coop {
+uint64_t JoinPasswordTag(const std::string& password) {
+    if (password.empty()) return 0;
+    uint64_t h = 1469598103934665603ull;
+    const std::string s = "BSMP-join-v1:" + password;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return h ? h : 1;
+}
+}  // namespace coop

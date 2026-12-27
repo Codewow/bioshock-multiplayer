@@ -321,7 +321,7 @@ void OnTkProp(uint8_t from, const uint8_t* payload, size_t len) {
                     ObjectName(r.actor).c_str(), m.cls, best);
         }
         if (!r.actor) {
-            if (g_unresolved.insert(path).second) Log("tkprops: %s from player %u is not in this level", m.path, from);
+            if (g_unresolved.size() < 512 && g_unresolved.insert(path).second) Log("tkprops: %s from player %u is not in this level", m.path, from);
             g_remote.erase(path);
             return;
         }

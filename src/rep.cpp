@@ -75,6 +75,7 @@
 #include "scaling.h"
 #include "scripthook.h"
 #include "server.h"
+#include "wire_policy.h"
 
 namespace coop {
 namespace {
@@ -1117,6 +1118,7 @@ void* LoadedClass(const std::string& name) {
     auto it = g_classCache.find(name);
     if (it != g_classCache.end()) return it->second;
     void* c = FindLoadedClass(name.c_str());
+    if (!c) CapMap(g_classCache, 2048);  // class names come from the wire
     g_classCache[name] = c;
     return c;
 }

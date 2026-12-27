@@ -64,6 +64,8 @@ add_library(dinput8 SHARED
   src/engine.cpp
   src/net.cpp
   src/wire_policy.cpp
+  src/player_cap.cpp
+  src/statebatch.cpp
   src/steamnet.cpp
   src/overlay.cpp
   src/session.cpp
@@ -98,17 +100,20 @@ add_library(dinput8 SHARED
   src/pullin.cpp
   src/tkprops.cpp
   src/grenades.cpp
+  src/serverlist.cpp
+  src/serverlist_net.cpp
+  src/browser.cpp
   src/dinput8.def
 )
 target_compile_definitions(dinput8 PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(dinput8 PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(dinput8 PRIVATE minhook imgui enet d3d11 dxgi kernel32 user32 shell32)
+target_link_libraries(dinput8 PRIVATE minhook imgui enet d3d11 dxgi kernel32 user32 shell32 iphlpapi winhttp)
 # Map file: resolves dinput8+RVA addresses from hang traces and crash logs.
 target_link_options(dinput8 PRIVATE "/MAP:${CMAKE_BINARY_DIR}/dinput8.map")
 set_target_properties(dinput8 PROPERTIES OUTPUT_NAME "dinput8")
 
 # --- Offline tests (not built by default: cmake --build <dir> --target coop_tests) ----------------
-add_executable(coop_tests EXCLUDE_FROM_ALL tests/coop_tests.cpp src/log_sanitize.cpp src/wire_policy.cpp src/swfpatch.cpp src/guestkit.cpp)
+add_executable(coop_tests EXCLUDE_FROM_ALL tests/coop_tests.cpp src/log_sanitize.cpp src/wire_policy.cpp src/swfpatch.cpp src/guestkit.cpp src/serverlist.cpp src/player_cap.cpp src/statebatch.cpp)
 target_compile_definitions(coop_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(coop_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(coop_tests PRIVATE kernel32 shell32)
@@ -118,4 +123,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/netfuzz.cpp")
   add_executable(netfuzz EXCLUDE_FROM_ALL tools/netfuzz.cpp)
   target_compile_definitions(netfuzz PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
   target_link_libraries(netfuzz PRIVATE enet)
+endif()
+
+# --- Synthetic test clients (test-only, loopback only; never part of the DLL: cmake --build <dir> --target synthclient)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/synthclient/synthclient.cpp")
+  add_executable(synthclient EXCLUDE_FROM_ALL tools/synthclient/synthclient.cpp src/statebatch.cpp)
+  target_compile_definitions(synthclient PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(synthclient PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(synthclient PRIVATE enet)
 endif()

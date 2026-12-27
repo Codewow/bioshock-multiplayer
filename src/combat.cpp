@@ -39,6 +39,7 @@
 #include "puppets.h"
 #include "rep.h"  // M9: replicas are named by the host's object path on the wire
 #include "scripthook.h"
+#include "wire_policy.h"
 
 namespace coop {
 namespace {
@@ -1059,6 +1060,7 @@ void* FindEnemy(const std::string& path) {
         g_pathMiss.erase(path);
         return obj;
     }
+    if (miss == g_pathMiss.end()) CapMap(g_pathMiss, 4096);  // paths come from the wire
     g_pathMiss[path] = g_now;
     return nullptr;
 }
@@ -1143,6 +1145,14 @@ bool ReplayTakeDamage(void* victim, void* stim, void* damager, const DamageMsg& 
     return CallFunction(victim, L"TakeDamage", buf.data(), buf.size());
 }
 
+// Who damaged which enemy, when (this copy's own record: kill credit in Horde uses it, not a claim on the wire).
+std::map<std::pair<void*, uint8_t>, DWORD> g_damagedBy;
+void NoteDamageBy(void* enemy, uint8_t player) {
+    const auto key = std::make_pair(enemy, player);
+    if (!g_damagedBy.count(key)) CapMap(g_damagedBy, 8192);
+    g_damagedBy[key] = GetTickCount();
+}
+
 void ApplyRemoteDamage(uint8_t from, const DamageMsg& m) {
     if (!g_applyDamage) return;
     const std::string path = Str(m.path, sizeof(m.path));
@@ -1160,6 +1170,25 @@ void ApplyRemoteDamage(uint8_t from, const DamageMsg& m) {
     }
     void* pup = PuppetActor(from);
     if (pup && !ObjectAlive(pup)) pup = nullptr;
+    // Cheap sanity checks (co-op cheating is accepted; only impossible claims go): real numbers within a weapon's
+    // reach, and an enemy near the claimant's body here.
+    {
+        const char* why = nullptr;
+        if (!PlausibleCoopDamage(m.delta, m.crit, m.atten, m.hits)) why = "impossible damage numbers";
+        if (!why && pup) {
+            const FVector a = Loc(pup), b = Loc(victim);
+            const float dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
+            const float reach = (m.flags & kDmgMelee) ? kCoopMeleeRange : kCoopClaimRange;
+            if (dx * dx + dy * dy + dz * dz > reach * reach) why = (m.flags & kDmgMelee) ? "melee out of reach" : "enemy too far away";
+        }
+        if (why) {
+            static RejectLog rejects;
+            uint32_t n = 0;
+            if (rejects.Note(from, GetTickCount(), n)) Log("combat: refused %u damage claim(s) from player %u (%s)", n, from, why);
+            return;
+        }
+    }
+    NoteDamageBy(victim, from);
     const std::string stimName = Str(m.stimSet, sizeof(m.stimSet));
     void* stim = FindStimuliSet(stimName);
     const bool killed = (m.flags & kDmgKilled) != 0;
@@ -1838,5 +1867,12 @@ void CombatCommand(const char* line) {
         Log("combat: unknown '%s' (status, fire [kind], cast [ability], kind N, hit [amount] [set], sets, chan N, "
             "anims/fx/kill/aggro/send/apply/log on|off)", a);
     }
+}
+}  // namespace coop
+
+namespace coop {
+bool CombatDamagedRecently(void* enemy, uint8_t player, unsigned withinMs) {
+    const auto it = g_damagedBy.find(std::make_pair(enemy, player));
+    return it != g_damagedBy.end() && GetTickCount() - it->second <= withinMs;
 }
 }  // namespace coop
