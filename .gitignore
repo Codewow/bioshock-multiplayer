@@ -1,0 +1,27 @@
+# Build outputs
+/build/
+/out/
+/release/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.map
+*.dll
+*.zip
+
+# Python / editor / tooling
+.venv/
+__pycache__/
+*.pyc
+.vs/
+.vscode/
+.claude/
+
+# Runtime files the mod writes next to the game
+coop_logs/
+coop_cmd.txt
+coop_cmd_*.txt
+*.log
+*.dmp

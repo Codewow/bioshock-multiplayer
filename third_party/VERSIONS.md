@@ -1,0 +1,3 @@
+- minhook: https://github.com/TsudaKageyu/minhook.git @ 6c159f4e551edaff1bc00b4dd267fa53bfabca74 (2026-12-10)
+- imgui: https://github.com/ocornut/imgui.git @ 4ae4a14e113feba6235430a2399253a18da67a60 (2026-12-18)
+- enet: https://github.com/lsalzman/enet.git @ 5a9c537fd464b3c6d3c55e1d3bd47588faf71b42 (2026-06-23)
