@@ -7,6 +7,7 @@
 // runtime in any copy. A copy launched as a joiner (or with SeparateProfile=1) can host/join/stop
 // freely.
 #include "menu.h"
+#include "gamesync.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -250,6 +251,7 @@ void ApplyRequest(const Request& r) {
         }
         case ReqKind::Quit: {
             Log("menu: quit requested (restart to apply join)");
+            GuestProgressFlush("quit");
             ExecConsole(L"quit");
             break;
         }

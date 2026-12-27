@@ -11,6 +11,7 @@
 
 #include "../src/log.h"
 #include "../src/swfpatch.h"
+#include "../src/guestkit.h"
 
 namespace {
 int g_fail = 0, g_pass = 0;
@@ -173,11 +174,62 @@ void SwfTests(int argc, wchar_t** argv) {
         Check(!coop::ApplyPausePatch(cmp, o, &why), "refuses a compressed movie");
     }
 }
+
+// Guest story kit (guestkit.cpp): a first join / dead-at-travel guest gets the host's story kit and its own progress.
+void GuestKitTests() {
+    using coop::ComposeGuestState;
+    using coop::StoryKitPlasmids;
+    const std::string host =
+        "W Pistol 6 3 Pistol_Bullet Damage#0:2 Clip:1\n"
+        "W Shotgun 4 0 Shotgun_00Buck - -\n"
+        "H Pistol\n"
+        "I Pistol_Bullet 40\nI MedHypo 5\nI RubberHoseComponent 3\nI EnzymeSampleComponent 2\nI R-34 1\n"
+        "A ElectricBoltTwo#0\nA IncinerationTwo#0\nA TelekinesisTwo#0\nA WinterBlast#0\nA ShorterAlarm#0\n"
+        "T 1 4 ElectricBoltTwo#0 IncinerationTwo#0 TelekinesisTwo#0 WinterBlast#0 None#0 None#0\n"
+        "T 2 2 ShorterAlarm#0 None#0 None#0 None#0 None#0 None#0\n"
+        "T 3 1 None#0 None#0 None#0 None#0 None#0 None#0\nT 4 1 None#0 None#0 None#0 None#0 None#0 None#0\n"
+        "F 1\nE 80.000\nC 900\nD 300\nP 100.000 150.000 120.000\n";
+    auto own = [](const std::string& c) { return coop::GuestItemLooksConsumable(c); };
+    auto has = [](const std::string& t, const char* line) { return t.find(line) != std::string::npos; };
+    std::string rep;
+    // kit by level: Electro Bolt from 1-Medical on, Incinerate on 1-Medical only once the host has it, later always
+    Check(StoryKitPlasmids("1-Welcome", {}).empty(), "kit: 1-Welcome before the grant");
+    Check(StoryKitPlasmids("1-Welcome", {"ElectricBolt#0"}).size() == 1, "kit: 1-Welcome after the grant");
+    Check(StoryKitPlasmids("1-Medical", {}).size() == 1, "kit: 1-Medical before Incinerate");
+    Check(StoryKitPlasmids("1-Medical", {"IncinerationTwo#0"}).size() == 2, "kit: 1-Medical after Incinerate (upgraded)");
+    Check(StoryKitPlasmids("1-Medical", {"IncinerationTwo#0", "Telekinesis#0"}).size() == 3, "kit: 1-Medical after Telekinesis");
+    Check(StoryKitPlasmids("3-Arcadia", {}).size() == 3, "kit: later level, not from the host's inventory");
+    // fresh join on 3-Arcadia: no own progress
+    std::string t = ComposeGuestState(host, "", "3-Arcadia", own, rep);
+    Check(has(t, "W Pistol 6 0 Pistol_Bullet - -\n"), "fresh: weapon without the host's upgrades");
+    Check(has(t, "I Pistol_Bullet 40\n") && has(t, "I EnzymeSampleComponent 2\n") && has(t, "I R-34 1\n"), "fresh: ammo and quest items");
+    Check(!has(t, "MedHypo") && !has(t, "RubberHose"), "fresh: no host consumables or parts");
+    Check(has(t, "A ElectricBolt#0\n") && has(t, "A Incineration#0\n") && has(t, "A Telekinesis#0\n"), "fresh: story plasmids");
+    Check(!has(t, "WinterBlast") && !has(t, "ShorterAlarm") && !has(t, "Two#0"), "fresh: no host-found plasmids or tonics");
+    Check(has(t, "T 1 4 ElectricBolt#0 Incineration#0 Telekinesis#0 None#0"), "fresh: story plasmids equipped");
+    Check(has(t, "T 2 2 None#0 None#0"), "fresh: no tonics equipped");
+    Check(has(t, "C 0\n") && has(t, "D 0\n"), "fresh: no host money or ADAM");
+    // returning guest: own progress
+    const std::string mine = "W Pistol 2 5 Pistol_Bullet Damage#0:5 Clip:1\nI MedHypo 2\nI Pistol_Bullet 7\n"
+                             "A ElectricBolt#0\nA Cyclone#0\nA HackerExpert#0\n"
+                             "T 1 2 ElectricBolt#0 Cyclone#0 None#0 None#0 None#0 None#0\n"
+                             "T 2 1 HackerExpert#0 None#0 None#0 None#0 None#0 None#0\nC 55\nD 40\n";
+    t = ComposeGuestState(host, mine, "3-Arcadia", own, rep);
+    Check(has(t, "W Pistol 6 5 Pistol_Bullet Damage#0:5 Clip:1\n"), "own: weapon keeps own upgrades");
+    Check(has(t, "I MedHypo 2\n") && !has(t, "I MedHypo 5") && has(t, "I Pistol_Bullet 40\n") && !has(t, "I Pistol_Bullet 7"), "own: own consumables, kit ammo");
+    Check(has(t, "A Cyclone#0\n") && has(t, "A HackerExpert#0\n") && has(t, "A Incineration#0\n") && !has(t, "WinterBlast"), "own: own plasmids + kit, not the host's");
+    Check(has(t, "T 1 2 ElectricBolt#0 Cyclone#0 None#0"), "own: own track kept (no free unlocked slot)");
+    Check(has(t, "T 2 1 HackerExpert#0"), "own: own tonic");
+    Check(has(t, "C 55\n") && has(t, "D 40\n"), "own: own money and ADAM");
+    Check(coop::IsStoryKitPlasmid("TelekinesisTwo") && !coop::IsStoryKitPlasmid("WinterBlast") && !coop::IsStoryKitPlasmid("ShorterAlarm"), "story kit plasmid names");
+    Check(coop::GuestItemLooksConsumable("Gin") && !coop::GuestItemLooksConsumable("EngineeringKey"), "consumable names");
+}
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
     SanitizeTests();
     SwfTests(argc, argv);
+    GuestKitTests();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

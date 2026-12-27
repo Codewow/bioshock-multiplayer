@@ -81,6 +81,8 @@
 #include "scripthook.h"
 #include "world.h"
 #include "worldsync.h"
+#include "guestkit.h"
+#include "loadout.h"
 
 namespace coop {
 extern std::string g_hostQuest, g_hostQuestMap;
@@ -114,7 +116,8 @@ const uint8_t kScoPrologue[] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x51, 0x53, 
 // ---- settings ---------------------------------------------------------------------------------------
 struct Settings {
     bool enabled = true;
-    std::vector<std::string> localScriptClasses, localScripts, localMessages, clientSkipActions, shareItems, snapActions, coopBlock;
+    std::vector<std::string> localScriptClasses, localScripts, localMessages, clientSkipActions, shareItems, shareSkipScripts, snapActions,
+        coopBlock;
     bool sceneSnap = true, forceMoveAny = true;
     int dedupMs = 2000;
     bool verbose = false;
@@ -165,7 +168,12 @@ void LoadSettings() {
                                L"MessageZoneEntered,MessageZoneExited,MessagePressureChanged,MessageDeathPrevented");
     g_set.clientSkipActions = list(L"StoryClientSkipActions", L"ActionChangeLevel,ActionSaveGame,ActionAutoSave");
     // "*": every item whose pickup starts a synced story script (wrench, pistol, plasmids, keys...).
-    g_set.shareItems = list(L"StoryShareItems", L"*,-Whiskey,-Beer,-Wine,-Booze,-Food,-Chips,-Cigarette,-Ammo,-Hypo,-Money,-EveHypo,-Medkit,-Health,-Ammunition,-Gin,-scotch,-IonicGelCan");
+    g_set.shareItems = list(L"StoryShareItems", L"*,-Whiskey,-Beer,-Wine,-Booze,-Food,-Chips,-Cigarette,-Ammo,-Hypo,-Money,-EveHypo,-Medkit,-Health,-Ammunition,-Gin,-scotch,-IonicGelCan,-Gathererreward");
+    // 2026-12-27 (user: world loot goes to the picker only, vending is personal, story grants go to everyone): scripts that
+    // react to a pickup without being its story are no story grant. Logs: Event_PlasmidFound_ShorterAlarm (2-Fisheries hint
+    // for a hidden tonic) gave every player the tonic; 4-Recreation's CohenIntercomOn reacts to every item (diaries, U-Invent
+    // formulas, a Tenenbaum gift tonic, Gatherer's Garden buys); BloodAlcoholLevel to every drink; SupplyAmmo* to ammo.
+    g_set.shareSkipScripts = list(L"StoryShareSkipScripts", L"Event_PlasmidFound_*,Event_TonicFound_*,CohenIntercomOn,BloodAlcoholLevel,SupplyAmmo*");
     // Actions that move "the player" relative to where it stands (the plasmid overdose walk to the
     // railing and its root-motion fall): on a client replay, the local player first goes to where
     // the host is, so the scene plays from the same spot (else the guest walks/falls out of the world).
@@ -176,10 +184,10 @@ void LoadSettings() {
     g_set.coopBlock = list(L"StoryCoopBlockScripts", L"SealEntrance,CloseGateScript");
     g_set.verbose = GetPrivateProfileIntW(L"Coop", L"StoryLog", 0, ini.c_str()) != 0;
     Log("story: settings StorySync=%d LocalScriptClasses=%s LocalScripts=%s LocalMessages=%s ClientSkipActions=%s "
-        "ShareItems=%s DedupMs=%d Log=%d",
+        "ShareItems=%s ShareSkipScripts=%s DedupMs=%d Log=%d",
         g_set.enabled, JoinList(g_set.localScriptClasses).c_str(), JoinList(g_set.localScripts).c_str(),
         JoinList(g_set.localMessages).c_str(), JoinList(g_set.clientSkipActions).c_str(),
-        JoinList(g_set.shareItems).c_str(), g_set.dedupMs, g_set.verbose);
+        JoinList(g_set.shareItems).c_str(), JoinList(g_set.shareSkipScripts).c_str(), g_set.dedupMs, g_set.verbose);
 }
 
 // ---- state -----------------------------------------------------------------------------------------
@@ -692,11 +700,63 @@ Kind Classify(void* script, void* msg, void* disp, std::string& why) {
 }
 
 // ---- story items -----------------------------------------------------------------------------------
-void MaybeQueueGrant(void* msg, uint8_t origin, const char* where) {
+bool ShareSkipScript(void* script) {
+    if (!script) return false;
+    const std::string label = LabelOf(script), name = ObjectName(script);
+    for (auto& pat : g_set.shareSkipScripts) {
+        if (pat.empty()) continue;
+        if (pat.back() == '*') {
+            const size_t k = pat.size() - 1;
+            if ((label.size() >= k && _strnicmp(label.c_str(), pat.c_str(), k) == 0) ||
+                (name.size() >= k && _strnicmp(name.c_str(), pat.c_str(), k) == 0))
+                return true;
+        } else if (_stricmp(pat.c_str(), label.c_str()) == 0 || _stricmp(pat.c_str(), name.c_str()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+void MaybeQueueGrant(void* msg, uint8_t origin, const char* where, void* script) {
     if (g_set.shareItems.empty() || origin == LocalPlayerId() || LootIsPersonal() || !msg) return;
+    // 2026-12-27 (live, 1-Medical): the Telekinesis pickup (TKPlasmid) starts no script on MessageReceivedInventory; its
+    // story script GotTelekinesis (the TunnelCollapse debris) reacts to MessagePlayerEquippedPlasmid, so the others never
+    // got it. An equip of a story-kit plasmid (guestkit.h: Electro Bolt, Incinerate, Telekinesis) that a story script
+    // reacts to gives that plasmid to every player too.
+    if (IsA(msg, "MessagePlayerEquippedPlasmid")) {
+        if (ShareSkipScript(script)) return;
+        std::string pl = GetNameProp(msg, "Plasmid");
+        if (pl.empty() || pl == "None")
+            if (void* o = GetObjectProp(msg, "Plasmid")) pl = ObjectName(o);
+        const std::string base = pl.substr(0, pl.find_first_of("_#"));
+        if (base.empty() || !IsStoryKitPlasmid(base)) return;
+        std::string family = base;
+        for (const char* up : {"Three", "Two"})
+            if (family.size() > strlen(up) && family.compare(family.size() - strlen(up), strlen(up), up) == 0) family.resize(family.size() - strlen(up));
+        void* cls = FindLoadedClass(family.c_str());
+        if (!cls) {
+            Note("%s: player %u equipped story plasmid %s: class %s not loaded here", where, origin, pl.c_str(), family.c_str());
+            return;
+        }
+        const uint64_t now = NowMs();
+        auto it = g_grantedAt.find(cls);
+        if (it != g_grantedAt.end() && now - it->second < 30000) return;  // equips repeat (slot changes): one grant
+        g_grantedAt[cls] = now;
+        g_grantQueue.push_back({cls, 1});
+        Note("%s: player %u equipped story plasmid %s (%s) -> giving it to the local player too", where, origin, family.c_str(),
+             script ? LabelOf(script).c_str() : "?");
+        return;
+    }
     if (!IsA(msg, "MessageReceivedInventory")) return;
     void* item = GetObjectProp(msg, "ActualClass");
     if (!item) return;
+    if (ShareSkipScript(script)) {
+        static std::set<std::string> said;
+        const std::string key = LabelOf(script) + "|" + ObjectName(item);
+        if (said.insert(key).second)
+            Note("%s: player %u got %s; %s (%s) is no story grant: it stays that player's", where, origin, ObjectName(item).c_str(),
+                 ObjectName(script).c_str(), LabelOf(script).c_str());
+        return;
+    }
     std::vector<std::string> want, skip;
     for (auto& e : g_set.shareItems) (e.size() > 1 && e[0] == '-' ? skip : want).push_back(e[0] == '-' ? e.substr(1) : e);
     const bool any = std::find(want.begin(), want.end(), "*") != want.end();
@@ -1274,7 +1334,7 @@ bool OnScriptExecute(void* self, void* /*func*/, void* parms) {
         ++g_cnt.hostExec;
         g_hostLastExec[ObjectPath(self) + "|" + ClassName(msg)] = now;
         HostBroadcast(self, msg);
-        MaybeQueueGrant(msg, g_origin, "host");
+        MaybeQueueGrant(msg, g_origin, "host", self);
         return false;
     }
     // Client: the host decides. Forward what the local player caused; drop the rest.
@@ -2362,7 +2422,7 @@ void OnExec(uint8_t from, const uint8_t* p, size_t n) {
     const bool ok = CallFunction(script, L"execute", &m, sizeof(m));
     --g_replaying;
     if (ok) QueueSpawnChecks(script);
-    MaybeQueueGrant(msg, origin, "replay");
+    MaybeQueueGrant(msg, origin, "replay", script);
     DeleteMessageObj(msg);
     if (ok) ++g_cnt.replayed;
     else ++g_cnt.replayFailed;
@@ -2811,6 +2871,30 @@ void UpdateStory(float /*dt*/) {
         else ++it;
     }
     CheckSpawns();
+    // Story plasmid pickups (guestkit.h): one gone here (another player took it: world.cpp hid it) and this player
+    // lacks that plasmid -> it is given here too (the story needs it on this level, every player has it).
+    static uint64_t s_kitAt = 0;
+    if (IsNetActive() && g_lp.pawn && now - s_kitAt > 3000) {
+        s_kitAt = now;
+        static std::set<std::string> s_given;
+        for (auto& [plasmid, label] : StoryKitPickups(map)) {
+            const std::string key = map + "|" + plasmid;
+            if (s_given.count(key)) continue;
+            bool gone = false, seen = false;
+            for (void* a : FindObjectsOfClass("PlasmidPickups", "", 64)) {  // cached index, no fresh walk
+                if (LabelOf(a) != label || ObjectPath(a).rfind(map + ".", 0) != 0) continue;
+                seen = true;
+                if (GetBoolProp(a, "bHidden") == 1 || GetBoolProp(a, "bDeleteMe") == 1) gone = true;
+            }
+            if (!seen || !gone || LoadoutHasPlasmidFamily(plasmid.c_str())) continue;
+            void* cls = FindLoadedClass(plasmid.c_str());
+            if (!cls) continue;
+            s_given.insert(key);
+            g_grantQueue.push_back({cls, 1});
+            Note("story pickup %s (%s) was taken by another player: %s is given to the local player too", label.c_str(), map.c_str(),
+                 plasmid.c_str());
+        }
+    }
     if (!g_grantQueue.empty() && g_lp.pawn) {
         auto q = g_grantQueue;
         g_grantQueue.clear();
@@ -2942,6 +3026,10 @@ bool StoryFireScript(void* script, const char* msgClass, const std::vector<std::
 uint32_t StoryExecSeq() { return ExecSeqImpl(); }
 void StoryExpectSave(const char* map, uint32_t seq) { ExpectSaveImpl(map, seq); }
 void StorySaveLoaded(const std::string& map) { SaveLoadedImpl(map); }
+void StoryStateApplyBegin() { ++g_granting; }
+void StoryStateApplyEnd() {
+    if (g_granting > 0) --g_granting;
+}
 void StoryEchoBegin() { ++g_echo; }
 void StoryEchoEnd() { if (g_echo > 0) --g_echo; }
 bool StoryEndGameActive() { return g_endGame; }

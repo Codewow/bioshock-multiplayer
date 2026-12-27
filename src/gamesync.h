@@ -9,4 +9,6 @@ void InitGameSync();
 // "!" debug commands (sync, sendsave, travel, travelpolicy, syncstatus, savetest, loadsync).
 // Returns true if the line was one of ours.
 bool HandleGameSyncCommand(const char* line);
+// A guest saves its own progress with this host now (quit, window close; it is also saved every 30 s and on leaving).
+void GuestProgressFlush(const char* why);
 }  // namespace coop

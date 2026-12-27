@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "gamesync.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -59,6 +60,7 @@ bool IsInputMessage(UINT msg) {
 }
 
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CLOSE) GuestProgressFlush("window closed");
     // RunUnfocused: the engine stops rendering and ticking when it hears it lost focus. Hide those
     // notices so a co-op copy keeps running in the background (two copies side by side, tabbing out).
     if (Cfg().runUnfocused) {

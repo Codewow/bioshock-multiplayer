@@ -30,6 +30,10 @@ std::string LoadoutPlasmidOfFamily(const char* family);
 bool LoadoutHordeSetPlasmid(const char* className, std::string& msg);
 // Save-free travel (gamesync.cpp TravelSync=snapshot): the player's state as text, and applying such a text to the
 // local player (weapons, upgrades, clips, ammo and items, plasmids + slots, EVE, money, ADAM, health and maxima).
+// True while a PvP mode loadout is granted (the real inventory is in its snapshot).
+bool LoadoutGrantedNow();
+// The local player has a plasmid/tonic of this family (Two/Three upgrades count) available.
+bool LoadoutHasPlasmidFamily(const char* family);
 std::string LoadoutSerialize(void* pawn);
 bool LoadoutApplySerialized(const std::string& text, std::string& report);
 }  // namespace coop

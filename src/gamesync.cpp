@@ -60,6 +60,8 @@
 #include "engine.h"
 #include "iat_hook.h"
 #include "loadout.h"
+#include "guestkit.h"
+#include "worldsync.h"
 #include "log.h"
 #include "perf.h"
 #include "scaling.h"
@@ -1150,7 +1152,96 @@ struct ClientState {
     std::string ownWhy;
     uint64_t ownMs = 0;
     uint64_t ownApplyAtMs = 0;  // after a sync load: when to put it back (the loaded pawn needs a moment)
+    // User 2026-12-27 ("story kit + own progress"): no own state of this level (a first join, dead at a travel) ->
+    // the host's story kit + this guest's progress saved with this host (guestkit.h), not a copy of the host's state.
+    bool composeNext = false;
+    bool ownReady = false;      // this pawn holds this player's own state (it may be saved as its progress)
+    std::string lastSaved;      // last progress text written
+    uint64_t lastSaveMs = 0;
 } g_cl;
+
+bool LoadoutApplyQuiet(const std::string& text, std::string& report) {
+    StoryStateApplyBegin();
+    const bool ok = LoadoutApplySerialized(text, report);
+    StoryStateApplyEnd();
+    return ok;
+}
+// ---- guest progress with a host (per profile and host) -----------------------------------------------------------
+std::wstring SafeFileName(const std::string& n) {
+    std::wstring w = Widen(n.empty() ? "unknown" : n.c_str());
+    for (auto& c : w)
+        if (!(iswalnum(c) || c == L'-' || c == L'_')) c = L'_';
+    return w;
+}
+std::string HostKey() {
+    for (auto& r : RemotePlayers())
+        if (r.id == 0 && !r.name.empty()) return r.name;
+    if (Cfg().transport == NetTransport::Steam && Cfg().steamHost) return "steam-" + std::to_string(Cfg().steamHost);
+    return Cfg().address + "-" + std::to_string(Cfg().port);
+}
+std::wstring GuestStatePath() {
+    wchar_t local[MAX_PATH] = {};
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) return L"";
+    return std::wstring(local) + L"\\BioShockCoop\\profiles\\" + SafeFileName(Cfg().profile.empty() ? Cfg().playerName : Cfg().profile) +
+           L"\\GuestState\\" + SafeFileName(HostKey()) + L".txt";
+}
+std::string ReadGuestProgress() {
+    const std::wstring path = GuestStatePath();
+    std::string out;
+    HANDLE f = path.empty() ? INVALID_HANDLE_VALUE : CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return out;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(f, buf, sizeof(buf), &got, nullptr) && got && out.size() < 65536) out.append(buf, got);
+    CloseHandle(f);
+    return out;
+}
+// Saves this guest's own state as its progress with this host (only while it is its own: not the host's copy
+// between a join load and the kit, not a PvP loadout, alive, on a campaign level).
+void SaveGuestProgress(const char* why, bool force) {
+    if (IsHost() || !Cfg().keepOwnState || !g_cl.ownReady || LoadoutGrantedNow()) return;
+    LocalPlayer p = ReadLocalPlayer();
+    const std::string map = CurrentMapName();
+    if (!p.pawn || map.empty() || _strnicmp(map.c_str(), "Entry", 5) == 0) return;
+    const int off = FindPropertyOffset(p.pawn, "Health");
+    if (off < 0 || *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(p.pawn) + off) <= 0.f) return;
+    const std::string text = LoadoutSerialize(p.pawn);
+    if (text.empty() || (!force && text == g_cl.lastSaved)) return;
+    const std::wstring path = GuestStatePath();
+    if (path.empty()) return;
+    MakeDirs(path.substr(0, path.find_last_of(L'\\')));
+    const std::wstring tmp = path + L".part";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD put = 0;
+    const bool ok = WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &put, nullptr) && put == text.size();
+    CloseHandle(f);
+    if (ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (g_cl.lastSaved.empty() || force) Log("player state: progress with host '%s' saved (%s, %u bytes)", HostKey().c_str(), why,
+                                                 static_cast<unsigned>(text.size()));
+        g_cl.lastSaved = text;
+    }
+}
+// The story kit from `hostText` (the host's state; empty = this pawn, just loaded from the host's save) plus this
+// guest's saved progress.
+bool ApplyComposedState(const char* when, const std::string& hostTextIn) {
+    g_cl.composeNext = false;
+    LocalPlayer p = ReadLocalPlayer();
+    if (!p.pawn) return false;
+    const std::string hostText = hostTextIn.empty() ? LoadoutSerialize(p.pawn) : hostTextIn;
+    const std::string own = ReadGuestProgress();
+    std::string report, applied;
+    const std::string text = ComposeGuestState(hostText, own, CurrentMapName(), [](const std::string& cls) {
+        if (GuestItemLooksConsumable(cls)) return true;
+        void* c = FindLoadedClass(cls.c_str());
+        return c && (ClassIsChildOf(c, "Credits") || ClassIsChildOf(c, "AutoHack"));
+    }, report);
+    const bool ok = LoadoutApplyQuiet(text, applied);
+    g_cl.ownReady = ok;
+    Log("player state: %s on '%s' (host '%s'): %s -> %d %s", when, CurrentMapName().c_str(), HostKey().c_str(), report.c_str(), ok,
+        applied.c_str());
+    return ok;
+}
 
 void CaptureOwnState(const char* why) {
     g_cl.own.clear();
@@ -1167,20 +1258,27 @@ void CaptureOwnState(const char* why) {
     float hp = 0.f;
     if (off >= 0) hp = *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(p.pawn) + off);
     if (hp <= 0.f && !ArenaCoopWaiting()) {
-        Log("player state: dead before %s: the host's state is used", why);
+        g_cl.composeNext = true;
+        g_cl.ownReady = false;
+        Log("player state: dead before %s: the story kit + this player's saved progress are used", why);
         return;
     }
     // Co-op wait: a player down on a level with no Vita-Chamber comes back on the level change with its own state.
     if (hp <= 0.f) Log("player state: down (co-op wait) before %s: its own state is kept all the same", why);
+    SaveGuestProgress(why, true);
     g_cl.own = LoadoutSerialize(p.pawn);
     g_cl.ownGifts = SisterGiftCapture();
+    g_cl.ownReady = false;
     g_cl.ownWhy = why;
     g_cl.ownMs = NowMs();
     Log("player state: own state kept before %s on '%s' (%u bytes)", why, map.c_str(), static_cast<unsigned>(g_cl.own.size()));
 }
 // Applies the kept own state (once). False if there is none (or it is older than 10 minutes).
 bool ApplyOwnState(const char* when) {
-    if (g_cl.own.empty()) return false;
+    if (g_cl.own.empty()) {
+        g_cl.ownApplyAtMs = 0;
+        return g_cl.composeNext && ApplyComposedState(when, "");
+    }
     std::string text;
     text.swap(g_cl.own);
     g_cl.ownApplyAtMs = 0;
@@ -1189,7 +1287,8 @@ bool ApplyOwnState(const char* when) {
         return false;
     }
     std::string report;
-    const bool ok = LoadoutApplySerialized(text, report);
+    const bool ok = LoadoutApplyQuiet(text, report);
+    g_cl.ownReady = ok;
     Log("player state: own state (kept before %s) put back %s on '%s': %d %s", g_cl.ownWhy.c_str(), when, CurrentMapName().c_str(), ok,
         report.c_str());
     // Tenenbaum's gifts follow the rescuer (user 2026-12-25): own gift globals, then this copy's own present.
@@ -1260,8 +1359,13 @@ void FinishRx() {
 void IssueSyncLoad() {
     g_cl.loadDue = false;
     // A first join takes the host's state; a host reload, a recovery or a sync travel keeps this player's own.
-    if (g_rx.reason != kReasonJoin) CaptureOwnState(ReasonName(g_rx.reason));
-    else g_cl.own.clear();
+    if (g_rx.reason != kReasonJoin) {
+        CaptureOwnState(ReasonName(g_rx.reason));
+    } else {
+        g_cl.own.clear();
+        g_cl.ownReady = false;
+        g_cl.composeNext = Cfg().keepOwnState;  // the host's save carries the host's state: the kit + own progress after
+    }
     g_cl.levelAtLoad = GLevel();
     g_cl.loadIssued = true;
     g_cl.loadIssuedMs = NowMs();
@@ -1473,11 +1577,16 @@ void OnSnapChunk(uint8_t /*from*/, const uint8_t* payload, size_t len) {
     }
     std::string report;
     const uint64_t t0 = NowMs();
-    if (ApplyOwnState("after the travel")) {
+    if (g_cl.composeNext && g_cl.own.empty()) {
+        ApplyComposedState("story kit + progress after the travel", text);
+        Log("travel: host player state snapshot #%u on '%s' (%u bytes): only its story kit was used", h.xfer, h.map,
+            static_cast<unsigned>(text.size()));
+    } else if (ApplyOwnState("after the travel")) {
         Log("travel: host player state snapshot #%u on '%s' (%u bytes, %llu ms after arrival request): not applied, this player "
             "kept its own state", h.xfer, h.map, static_cast<unsigned>(text.size()), g_cl.awaitSinceMs ? t0 - g_cl.awaitSinceMs : 0ull);
     } else {
-        const bool ok = LoadoutApplySerialized(text, report);
+        const bool ok = LoadoutApplyQuiet(text, report);
+        g_cl.ownReady = ok;
         Log("travel: host player state snapshot #%u applied on '%s' (%u bytes, %llu ms after arrival request): %d %s", h.xfer, h.map,
             static_cast<unsigned>(text.size()), g_cl.awaitSinceMs ? t0 - g_cl.awaitSinceMs : 0ull, ok, report.c_str());
     }
@@ -1524,6 +1633,11 @@ void ClientFrame() {
         joinAskedMs = now;
     }
     if (!connected) joinAskedMs = 0;
+    if (g_cl.wasConnected && !connected) SaveGuestProgress("left the host", true);
+    if (connected && now - g_cl.lastSaveMs > 30000) {
+        g_cl.lastSaveMs = now;
+        SaveGuestProgress("every 30 s", false);
+    }
     g_cl.wasConnected = connected;
 
     if (g_rx.active && now - g_rx.beganMs > 120000) {
@@ -1540,7 +1654,8 @@ void ClientFrame() {
         g_cl.nudgeDue = true;
         g_cl.nudgeAtMs = now + 1500;
         Log("sync: host game loaded on '%s'", map.c_str());
-        if (!g_cl.own.empty()) g_cl.ownApplyAtMs = now + 2500;
+        if (!g_cl.own.empty() || g_cl.composeNext) g_cl.ownApplyAtMs = now + 2500;
+        else g_cl.ownReady = true;
         StorySaveLoaded(map);
         g_clock.active = g_catchUpRate > 1.f;
         g_clock.startedMs = now;
@@ -1922,6 +2037,10 @@ void InitGameSync() {
     RegisterMsgHandler(kMsgSnapChunk, &OnSnapChunk);
     AddOverlayDrawCallback(&DrawBarrier);
     AddFrameCallback(&SyncFrame);
+}
+
+void GuestProgressFlush(const char* why) {
+    if (IsNetActive() || g_cl.wasConnected) SaveGuestProgress(why, true);
 }
 
 bool HandleGameSyncCommand(const char* line) {

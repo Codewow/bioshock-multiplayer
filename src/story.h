@@ -27,4 +27,9 @@ void StoryExpectSave(const char* map, uint32_t seq);
 void StorySaveLoaded(const std::string& map);
 void StoryEchoBegin();
 void StoryEchoEnd();
+// While a player state is put back (gamesync: own state, story kit, travel snapshot): its inventory and equip
+// messages are no story events (2026-12-27: a rejoining guest's own Telekinesis/Incinerate equip was forwarded and
+// given to the host). Nests.
+void StoryStateApplyBegin();
+void StoryStateApplyEnd();
 }  // namespace coop

@@ -1809,6 +1809,15 @@ std::string PlasmidFamily(const std::string& n) {
     }
     return f;
 }
+// The local player has a plasmid/tonic of this family (ElectricBolt, ElectricBoltTwo...) available.
+bool LoadoutHasPlasmidFamily(const char* family) {
+    LocalPlayer lp = ReadLocalPlayer();
+    if (!lp.pawn) return false;
+    const std::string fam = PlasmidFamily(family);
+    for (auto& n : ReadAvailable(lp.pawn))
+        if (PlasmidFamily(NameText(n)) == fam) return true;
+    return false;
+}
 // Horde ADAM shop: the plasmid of this family on track 1 now ("" if none).
 std::string LoadoutPlasmidOfFamily(const char* family) {
     const std::string fam = PlasmidFamily(family);
@@ -1859,6 +1868,8 @@ bool LoadoutHordeSetPlasmid(const char* className, std::string& msg) {
     msg = replaced ? "upgraded" : "added";
     return true;
 }
+bool LoadoutGrantedNow() { return g_snap.valid; }
+
 bool LoadoutTonicEquipped(const char* className) {
     LocalPlayer lp = ReadLocalPlayer();
     if (!PawnUsable(lp)) return false;

@@ -89,6 +89,7 @@ add_library(dinput8 SHARED
   src/scaling.cpp
   src/rep.cpp
   src/story.cpp
+  src/guestkit.cpp
   src/sisters.cpp
   src/autopilot.cpp
   src/autocombat.cpp
@@ -106,7 +107,7 @@ target_link_options(dinput8 PRIVATE "/MAP:${CMAKE_BINARY_DIR}/dinput8.map")
 set_target_properties(dinput8 PROPERTIES OUTPUT_NAME "dinput8")
 
 # --- Offline tests (not built by default: cmake --build <dir> --target coop_tests) ----------------
-add_executable(coop_tests EXCLUDE_FROM_ALL tests/coop_tests.cpp src/log_sanitize.cpp src/swfpatch.cpp)
+add_executable(coop_tests EXCLUDE_FROM_ALL tests/coop_tests.cpp src/log_sanitize.cpp src/swfpatch.cpp src/guestkit.cpp)
 target_compile_definitions(coop_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(coop_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(coop_tests PRIVATE kernel32 shell32)
