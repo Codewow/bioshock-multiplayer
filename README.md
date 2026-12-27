@@ -2,13 +2,24 @@
 
 A fan-made multiplayer mod for **BioShock Remastered** on PC (Steam).
 
-**Status: early release (v0.1.0).**
+**Status: early release (v0.1.1).**
 
 ## What it does
 
 - **Co-op campaign** for 2-4 players: shared enemies, story scenes, doors, pickups and level changes.
 - **PvP**: Free-for-all and Team Deathmatch on campaign maps, with optional bots.
 - **Horde**: waves that ramp from melee splicers up to Big Daddies, with an ADAM shop between waves.
+
+## Supported game versions
+
+| Game | Store | Status |
+|---|---|---|
+| **BioShock Remastered** (2016) | Steam (app 409710), build 27327739, updated 2026-12-12 | **Supported.** Every test on this page ran on this build. |
+| BioShock Remastered | GOG, Epic or other stores | Not tested. |
+| BioShock (2007 original, "Classic") | any | Not supported. |
+| BioShock 2, BioShock 2 Remastered, BioShock Infinite | any | Not supported. |
+
+The mod relies on details of the game's executable (`Build\Final\BioshockHD.exe`, 26,464,024 bytes in the tested build). If a game update breaks it, please [open an issue](https://github.com/Codewow/bioshock-multiplayer/issues) with your build ID: the `buildid` line in `steamapps\appmanifest_409710.acf` in your Steam library folder.
 
 ## Test coverage
 
