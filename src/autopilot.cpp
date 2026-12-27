@@ -10261,7 +10261,8 @@ bool AutopilotCommand(const char* line) {
         Log("autopilot: whoruns %s: %d action(s)", a + 8, n);
     } else if (strncmp(a, "escortcheat", 11) == 0) {
         g_escortCheat = strstr(a, "on") != nullptr;
-        Log("autopilot: %sescort cheat (bCannotDie + top-up for the escorted sister) %s", g_escortCheat ? "CHEAT " : "", g_escortCheat ? "ON" : "off");
+        if (g_escortCheat) Log("autopilot: CHEAT escort cheat (bCannotDie + top-up for the escorted sister) ON");
+        else Log("autopilot: escort cheat (bCannotDie + top-up for the escorted sister) off");
     } else if (strncmp(a, "tp ", 3) == 0) {
         // tp x y z: test CHEAT, logged: move the pawn there (collision checked by MoveActorTo); for a hard stop the
         // route cannot pass (2-Fisheries research camera), within the ~2 min unstick rule

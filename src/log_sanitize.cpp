@@ -386,6 +386,25 @@ std::string LogSanitize(const std::string& in) {
             while (i < in.size() && IsDigit(in[i])) out += in[i++];
             continue;
         }
+        // Security (2026-12-27): peer text (names, paths, lobby strings) must not forge log lines or hide text. C0
+        // controls (CR/LF, ESC, ...), DEL, C1 controls, U+2028/2029 and bidi overrides become a space.
+        {
+            const unsigned char c = static_cast<unsigned char>(in[i]);
+            size_t bad = (c < 0x20 || c == 0x7F) ? 1 : 0;
+            if (!bad && c == 0xC2 && i + 1 < in.size()) {
+                const unsigned char d = static_cast<unsigned char>(in[i + 1]);
+                if (d >= 0x80 && d <= 0x9F) bad = 2;
+            }
+            if (!bad && c == 0xE2 && i + 2 < in.size()) {
+                const unsigned char d = static_cast<unsigned char>(in[i + 1]), e = static_cast<unsigned char>(in[i + 2]);
+                if ((d == 0x80 && (e == 0x8E || e == 0x8F || (e >= 0xA8 && e <= 0xAE))) || (d == 0x81 && e >= 0xA6 && e <= 0xA9)) bad = 3;
+            }
+            if (bad) {
+                out += ' ';
+                i += bad;
+                continue;
+            }
+        }
         out += in[i++];
     }
     ReleaseSRWLockShared(&g_secLock);

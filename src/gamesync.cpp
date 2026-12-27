@@ -980,8 +980,8 @@ void HostIntroFrame() {
     }
 }
 
-void OnNewGameIntro(uint8_t /*from*/, const uint8_t* payload, size_t len) {
-    if (!IsJoin() || len < sizeof(NewGameIntroMsg)) return;
+void OnNewGameIntro(uint8_t from, const uint8_t* payload, size_t len) {
+    if (!IsJoin() || from != 0 || len < sizeof(NewGameIntroMsg)) return;
     NewGameIntroMsg m;
     memcpy(&m, payload, sizeof(m));
     m.map[sizeof(m.map) - 1] = 0;
@@ -1047,7 +1047,9 @@ void OnSnapRequest(uint8_t from, const uint8_t* payload, size_t len) {
     g_host.snapWaiting.push_back({from, m.map, NowMs()});
     Log("travel: player %u is on '%s' and asks for the player state", from, m.map);
 }
+void SyncThrottleFrame();
 void SnapHostFrame() {
+    SyncThrottleFrame();
     for (size_t i = 0; i < g_host.snapWaiting.size();) {
         auto& w = g_host.snapWaiting[i];
         const bool here = _stricmp(w.map.c_str(), CurrentMapName().c_str()) == 0;
@@ -1525,8 +1527,8 @@ void ClientTravelCall(const std::string& url) {
     const bool ok = CallFunction(reinterpret_cast<void*>(li), L"ServerTravel", parms, ps);
     Log("travel: snapshot travel: client ServerTravel('%s') -> %d", url.c_str(), ok);
 }
-void OnTravelNow(uint8_t /*from*/, const uint8_t* payload, size_t len) {
-    if (!IsJoin() || len < sizeof(TravelNowMsg)) return;
+void OnTravelNow(uint8_t from, const uint8_t* payload, size_t len) {
+    if (!IsJoin() || from != 0 || len < sizeof(TravelNowMsg)) return;
     TravelNowMsg m;
     memcpy(&m, payload, sizeof(m));
     m.url[sizeof(m.url) - 1] = 0;
@@ -1552,11 +1554,13 @@ void OnTravelNow(uint8_t /*from*/, const uint8_t* payload, size_t len) {
     CaptureOwnState("the travel");
     ClientTravelCall(m.url);
 }
-void OnSnapChunk(uint8_t /*from*/, const uint8_t* payload, size_t len) {
-    if (!IsJoin() || len < sizeof(SnapChunkHdr)) return;
+void OnSnapChunk(uint8_t from, const uint8_t* payload, size_t len) {
+    if (!IsJoin() || from != 0 || len < sizeof(SnapChunkHdr)) return;
     SnapChunkHdr h;
     memcpy(&h, payload, sizeof(h));
     h.map[sizeof(h.map) - 1] = 0;
+    // A player state is a few KB (LoadoutSerialize); 256 chunks of 900 bytes is far more than any real one.
+    if (h.count == 0 || h.count > 256 || len - sizeof(h) > 900) return;
     if (h.xfer != g_cl.snapXfer) {
         g_cl.snapXfer = h.xfer;
         g_cl.snapParts.assign(h.count, std::string());
@@ -1763,9 +1767,30 @@ void ClientFrame() {
 }
 
 // ---- Message handlers (game thread) ------------------------------------------------------------------
+uint64_t g_syncServedMs[256] = {};
+uint8_t g_syncDeferred[256] = {};  // reason of a request waiting for its 30 s (0 = none)
+void SyncThrottleFrame() {
+    const uint64_t now = NowMs();
+    for (int id = 1; id < 255; ++id) {
+        if (!g_syncDeferred[id] || now - g_syncServedMs[id] < 30000) continue;
+        const uint8_t reason = g_syncDeferred[id];
+        g_syncDeferred[id] = 0;
+        g_syncServedMs[id] = now;
+        if (!g_intro.active || g_intro.synced.count(static_cast<uint8_t>(id))) QueueSync(static_cast<uint8_t>(id), reason);
+    }
+}
 void OnSyncRequest(uint8_t from, const uint8_t* payload, size_t len) {
     if (IsJoin()) return;
     const uint8_t reason = len >= 1 ? payload[0] : kReasonJoin;
+    // A guest asks at most every 8 s (kClientRequestGapMs); a host save costs seconds, so one request per player per
+    // 30 s is served now and a later one waits for the rest of the 30 s (SyncThrottleFrame).
+    const uint64_t now = NowMs();
+    if (g_syncServedMs[from] && now - g_syncServedMs[from] < 30000) {
+        if (!g_syncDeferred[from]) Log("sync: player %u asked again within 30 s: served when the 30 s are over", from);
+        g_syncDeferred[from] = reason ? reason : kReasonJoin;
+        return;
+    }
+    g_syncServedMs[from] = now;
     Log("sync: player %u asks for the host game (%s)", from, ReasonName(reason));
     if (g_intro.active && !g_intro.synced.count(from)) {
         Log("intro: player %u is in its own intro: its sync waits for the end of the intro", from);
@@ -1871,8 +1896,8 @@ void SetFrozen(bool on) {
     Log("sync: load barrier: game %s", on ? "frozen" : "running");
 }
 
-void OnHostClock(uint8_t, const uint8_t* payload, size_t len) {
-    if (!IsJoin() || len < sizeof(HostClockMsg)) return;
+void OnHostClock(uint8_t from, const uint8_t* payload, size_t len) {
+    if (!IsJoin() || from != 0 || len < sizeof(HostClockMsg)) return;
     HostClockMsg m;
     memcpy(&m, payload, sizeof(m));
     m.map[sizeof(m.map) - 1] = 0;

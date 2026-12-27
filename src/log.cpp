@@ -77,7 +77,9 @@ void Log(const char* fmt, ...) {
     // Privacy: user folders, user/computer names, SteamIDs and IPs never reach the file (log.h).
     std::string clean = LogSanitize(msg);
     if (clean.size() > 1023) clean.resize(1023);
-    if (msg.find("CHEAT") != std::string::npos) SteamStatsNoteTesting("logged CHEAT");  // a cheat run never writes achievements
+    // A cheat run never writes achievements. Only the mod's own format text counts: a peer's name or path containing
+    // "CHEAT" in a logged line must not block this player's achievements (security, 2026-12-27).
+    if (strstr(fmt, "CHEAT")) SteamStatsNoteTesting("logged CHEAT");
 
     SYSTEMTIME t;
     GetLocalTime(&t);

@@ -2,7 +2,7 @@
 
 A fan-made multiplayer mod for **BioShock Remastered** on PC (Steam).
 
-**Status: early release (v0.1.1).**
+**Status: early release (v0.1.2).**
 
 ## What it does
 
@@ -19,7 +19,7 @@ A fan-made multiplayer mod for **BioShock Remastered** on PC (Steam).
 | BioShock (2007 original, "Classic") | any | Not supported. |
 | BioShock 2, BioShock 2 Remastered, BioShock Infinite | any | Not supported. |
 
-The mod relies on details of the game's executable (`Build\Final\BioshockHD.exe`, 26,464,024 bytes in the tested build). If a game update breaks it, please [open an issue](https://github.com/Codewow/bioshock-multiplayer/issues) with your build ID: the `buildid` line in `steamapps\appmanifest_409710.acf` in your Steam library folder.
+The mod relies on details of the game's executable (`Build\Final\BioshockHD.exe`, 26,464,024 bytes in the tested build). If a game update breaks it, please [open an issue](https://github.com/Codewow/bioshock-multiplayer/issues) with your build ID: the `buildid` line in the `appmanifest_409710.acf` file in your Steam library.
 
 ## Test coverage
 

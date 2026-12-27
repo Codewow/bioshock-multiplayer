@@ -17,6 +17,7 @@
 #include "log.h"
 #include "perf.h"
 #include "steamnet.h"
+#include "wire_policy.h"
 #include "world.h"
 
 namespace coop {
@@ -39,6 +40,7 @@ struct WelcomeMsg {
 struct RejectMsg {
     uint8_t type = kReject;
     uint16_t hostProto = kProtocolVersion;
+    uint8_t reason = 0;  // 0 protocol mismatch, 1 host full (older clients read only the first 3 bytes)
 };
 struct StateMsg {
     uint8_t type = kState;
@@ -169,6 +171,11 @@ bool g_lockReady = false;
 Transport* g_tr = nullptr;       // net thread only
 PeerId g_server = 0;             // client: connection to host
 std::map<PeerId, uint8_t> g_peerIds;  // host: peer -> player id
+std::map<PeerId, DWORD> g_pendingPeers;  // host: connected, no Hello yet (since tick); dropped after kHandshakeMs
+std::map<PeerId, PeerBudget> g_budgets;  // host: per-peer receive budget (wire_policy.h)
+constexpr DWORD kHandshakeMs = 10000;
+constexpr size_t kMaxClients = 7;        // players 1..7 (8 with the host: the FFA/TDM/Horde maximum)
+constexpr size_t kMaxInMod = 8192;       // queued module messages for the game thread
 
 void CopyStr(char* dst, size_t n, const std::string& s) {
     strncpy_s(dst, n, s.c_str(), _TRUNCATE);
@@ -200,6 +207,11 @@ public:
         } else {
             host_ = enet_host_create(nullptr, 1, 2, 0, 0);
             if (!host_) err = "could not create client socket";
+        }
+        if (host_) {
+            // Security (2026-12-27): ENet's defaults accept 32 MB packets and 32 MB of queued data per peer.
+            host_->maximumPacketSize = kMaxWirePacket;
+            host_->maximumWaitingData = 1u << 20;
         }
         return host_ != nullptr;
     }
@@ -344,8 +356,8 @@ void StoreRemote(const StateMsg& m) {
     smp.t = NowMs();
     PlayerState& st = smp.s;
     st.id = m.id;
-    st.name.assign(m.name, strnlen(m.name, sizeof(m.name)));
-    st.map.assign(m.map, strnlen(m.map, sizeof(m.map)));
+    st.name = CleanPlayerName(m.name, sizeof(m.name));
+    st.map = CleanPeerText(std::string(m.map, strnlen(m.map, sizeof(m.map))), sizeof(m.map));
     st.location = {m.x, m.y, m.z};
     st.rotation = {m.pitch, m.yaw, m.roll};
     st.physics = m.physics;
@@ -386,12 +398,41 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
     ++g_status.packetsIn;
     LeaveCriticalSection(&g_lock);
     const bool host = Cfg().netMode == NetMode::Host;
+    if (len > kMaxWirePacket) return;  // Steam allows 512 KB messages; nothing we send is over 1 KB
+    if (host) {
+        PeerBudget& b = g_budgets[from];
+        const BudgetVerdict v = ChargeBudget(b, GetTickCount(), len);
+        if (v == BudgetVerdict::Kick) {
+            auto it = g_peerIds.find(from);
+            Log("net: player %d flooded the host (over %u msgs or %u KB/s for %u s): disconnected",
+                it == g_peerIds.end() ? -1 : it->second, kHardMsgs, kHardBytes >> 10, kHardWindows);
+            g_budgets.erase(from);
+            g_tr->DisconnectLater(from);
+            return;
+        }
+        if (v == BudgetVerdict::Drop) {
+            if (b.dropped == 1) Log("net: a peer is over its receive budget: dropping its messages for this second");
+            return;
+        }
+    } else if (from != g_server) {
+        return;  // a client talks to its host only
+    }
     switch (data[0]) {
         case kHello: {
             if (!host || len < sizeof(HelloMsg)) return;
+            if (g_peerIds.count(from)) return;  // already handshaken: a second Hello would take a new id each time
             HelloMsg h;
             memcpy(&h, data, sizeof(h));
-            std::string name(h.name, strnlen(h.name, sizeof(h.name)));
+            const std::string name = CleanPlayerName(h.name, sizeof(h.name));
+            if (g_peerIds.size() >= kMaxClients) {
+                Log("net: rejecting '%s': host full (%u players)", name.c_str(), static_cast<unsigned>(g_peerIds.size()) + 1);
+                RejectMsg r;
+                r.reason = 1;
+                Send(from, &r, sizeof(r), kChanReliable, true);
+                g_tr->DisconnectLater(from);
+                g_pendingPeers.erase(from);
+                return;
+            }
             if (h.proto != kProtocolVersion) {
                 Log("net: rejecting '%s' (protocol %u, ours %u)", name.c_str(), h.proto, kProtocolVersion);
                 RejectMsg r;
@@ -400,6 +441,8 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
                 return;
             }
             uint8_t id = NextFreeId();
+            if (id == 0 || id >= kToAll) return;
+            g_pendingPeers.erase(from);
             g_peerIds[from] = id;
             WelcomeMsg w;
             w.yourId = id;
@@ -408,7 +451,7 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
             break;
         }
         case kWelcome: {
-            if (host || len < sizeof(WelcomeMsg)) return;
+            if (host || len < sizeof(WelcomeMsg) || data[1] == 0 || data[1] == kToAll) return;
             EnterCriticalSection(&g_lock);
             g_status.localId = data[1];
             LeaveCriticalSection(&g_lock);
@@ -416,10 +459,14 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
             break;
         }
         case kReject: {
+            if (host) return;
             uint16_t hp = 0;
-            if (len >= sizeof(RejectMsg)) memcpy(&hp, data + 1, 2);
-            SetState("rejected by host: protocol mismatch (host " + std::to_string(hp) + ", ours " +
-                     std::to_string(kProtocolVersion) + ")");
+            if (len >= 3) memcpy(&hp, data + 1, 2);
+            if (len >= sizeof(RejectMsg) && data[3] == 1)
+                SetState("rejected by host: the game is full");
+            else
+                SetState("rejected by host: protocol mismatch (host " + std::to_string(hp) + ", ours " +
+                         std::to_string(kProtocolVersion) + ")");
             break;
         }
         case kState: {
@@ -467,16 +514,30 @@ void HandlePacket(PeerId from, const uint8_t* data, size_t len) {
                 m[1] = it->second;  // never trust the client's id
                 const uint8_t to = m[2];
                 const bool reliable = true;
-                if (to == kToAll) {
-                    Broadcast(m.data(), m.size(), kChanReliable, reliable, from);
-                } else if (to != kToHost) {
-                    for (auto& kv : g_peerIds)
-                        if (kv.second == to) Send(kv.first, m.data(), m.size(), kChanReliable, reliable);
-                    return;  // not for the host
+                // Security (2026-12-27, wire_policy.h): host-only messages from a client are dropped, client-to-host
+                // ones are never relayed, so a guest cannot speak for the host to the other guests.
+                const RelayAction act = HostRouteClientMsg(m[0], to, m.size());
+                if (act == RelayAction::Drop) {
+                    static unsigned n = 0;
+                    if (n++ % 100 == 0) Log("net: dropped message type %u from player %u (host-only type; %u so far)", m[0], m[1], n);
+                    return;
                 }
+                if (act == RelayAction::Relay) {
+                    if (to == kToAll) {
+                        Broadcast(m.data(), m.size(), kChanReliable, reliable, from);
+                    } else {
+                        for (auto& kv : g_peerIds)
+                            if (kv.second == to && kv.first != from) Send(kv.first, m.data(), m.size(), kChanReliable, reliable);
+                        return;  // not for the host
+                    }
+                }
+            } else if (!ClientAcceptMsg(m[0], m[1], m.size())) {
+                static unsigned n = 0;
+                if (n++ % 100 == 0) Log("net: dropped message type %u marked from player %u (only the host sends it)", m[0], m[1]);
+                return;
             }
             EnterCriticalSection(&g_lock);
-            g_inMod.push_back(std::move(m));
+            if (g_inMod.size() < kMaxInMod) g_inMod.push_back(std::move(m));
             LeaveCriticalSection(&g_lock);
             break;
         }
@@ -522,6 +583,8 @@ void TeardownTransport() {
     }
     g_server = 0;
     g_peerIds.clear();
+    g_pendingPeers.clear();
+    g_budgets.clear();
 }
 
 void SetTransportName(const std::string& s) {
@@ -610,6 +673,7 @@ DWORD WINAPI NetThread(LPVOID) {
                         SetState("connected, handshaking");
                     } else {
                         Log("net: incoming connection");
+                        g_pendingPeers[ev.peer] = GetTickCount();
                     }
                     break;
                 case NetEvent::Receive:
@@ -617,6 +681,8 @@ DWORD WINAPI NetThread(LPVOID) {
                     break;
                 case NetEvent::Disconnect:
                     if (host) {
+                        g_pendingPeers.erase(ev.peer);
+                        g_budgets.erase(ev.peer);
                         auto it = g_peerIds.find(ev.peer);
                         if (it != g_peerIds.end()) {
                             LeaveMsg l;
@@ -639,6 +705,17 @@ DWORD WINAPI NetThread(LPVOID) {
             }
         }
         DWORD now = GetTickCount();
+        if (host) {
+            for (auto it = g_pendingPeers.begin(); it != g_pendingPeers.end();) {
+                if (now - it->second > kHandshakeMs) {
+                    Log("net: a connection sent no hello within %u s: disconnected", kHandshakeMs / 1000);
+                    g_tr->DisconnectLater(it->first);
+                    it = g_pendingPeers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
         if (!host && !g_server && now - lastRetry > 3000) {
             lastRetry = now;
             Connect();
@@ -713,6 +790,7 @@ void SendWorldEvent(WorldEventKind kind, const std::string& path) {
 }
 
 bool g_travelFragile[256] = {};
+bool g_noHandlerLogged[256] = {};
 void MarkMsgTravelFragile(uint8_t type) { g_travelFragile[type] = true; }
 void RegisterMsgHandler(uint8_t type, MsgHandler handler) {
     if (type >= kModuleMsgFirst) g_handlers[type] = handler;
@@ -746,7 +824,10 @@ void PumpNetMessages() {
         }
         MsgHandler h = g_handlers[m[0]];
         if (h) h(m[1], m.data() + kModHeader, m.size() - kModHeader);
-        else Log("net: no handler for message type %u", m[0]);
+        else if (!g_noHandlerLogged[m[0]]) {
+            g_noHandlerLogged[m[0]] = true;  // once per type: unknown types must not fill the log
+            Log("net: no handler for message type %u (logged once)", m[0]);
+        }
     }
 }
 

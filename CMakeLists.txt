@@ -63,6 +63,7 @@ add_library(dinput8 SHARED
   src/sigscan.cpp
   src/engine.cpp
   src/net.cpp
+  src/wire_policy.cpp
   src/steamnet.cpp
   src/overlay.cpp
   src/session.cpp
@@ -107,7 +108,14 @@ target_link_options(dinput8 PRIVATE "/MAP:${CMAKE_BINARY_DIR}/dinput8.map")
 set_target_properties(dinput8 PROPERTIES OUTPUT_NAME "dinput8")
 
 # --- Offline tests (not built by default: cmake --build <dir> --target coop_tests) ----------------
-add_executable(coop_tests EXCLUDE_FROM_ALL tests/coop_tests.cpp src/log_sanitize.cpp src/swfpatch.cpp src/guestkit.cpp)
+add_executable(coop_tests EXCLUDE_FROM_ALL tests/coop_tests.cpp src/log_sanitize.cpp src/wire_policy.cpp src/swfpatch.cpp src/guestkit.cpp)
 target_compile_definitions(coop_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(coop_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(coop_tests PRIVATE kernel32 shell32)
+
+# --- Local adversarial test client (not built by default: --target netfuzz). Loopback / LAN test copies only. ----
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/netfuzz.cpp")
+  add_executable(netfuzz EXCLUDE_FROM_ALL tools/netfuzz.cpp)
+  target_compile_definitions(netfuzz PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  target_link_libraries(netfuzz PRIVATE enet)
+endif()

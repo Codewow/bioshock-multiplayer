@@ -12,6 +12,7 @@
 #include "../src/log.h"
 #include "../src/swfpatch.h"
 #include "../src/guestkit.h"
+#include "../src/wire_policy.h"
 
 namespace {
 int g_fail = 0, g_pass = 0;
@@ -224,10 +225,66 @@ void GuestKitTests() {
     Check(coop::IsStoryKitPlasmid("TelekinesisTwo") && !coop::IsStoryKitPlasmid("WinterBlast") && !coop::IsStoryKitPlasmid("ShorterAlarm"), "story kit plasmid names");
     Check(coop::GuestItemLooksConsumable("Gin") && !coop::GuestItemLooksConsumable("EngineeringKey"), "consumable names");
 }
+
+// Security (2026-12-27): message routing policy, receive budgets, peer text, log line forging.
+void WirePolicyTests() {
+    using namespace coop;
+    // Host-only types a guest might send to kToAll to speak for the host: never relayed, never handled.
+    for (int t : {65, 66, 69, 71, 73, 75, 80, 83, 87, 90, 113, 128, 162, 163, 164, 165, 178, 184})
+        Check(HostRouteClientMsg(static_cast<uint8_t>(t), 255, 10) == RelayAction::Drop, "relay: host-only type from a client dropped");
+    // Client -> host types: handled by the host, never relayed even if addressed to everyone.
+    for (int t : {18, 21, 64, 68, 74, 85, 117, 160, 161})
+        Check(HostRouteClientMsg(static_cast<uint8_t>(t), 255, 10) == RelayAction::HostOnly, "relay: client-to-host type kept on the host");
+    Check(HostRouteClientMsg(17, 255, 10) == RelayAction::Relay, "relay: door event relayed");
+    Check(HostRouteClientMsg(49, 0, 10) == RelayAction::HostOnly, "relay: addressed to the host");
+    Check(HostRouteClientMsg(49, 255, 3 + 1001) == RelayAction::Drop, "relay: oversized payload dropped");
+    Check(HostRouteClientMsg(49, 255, 2) == RelayAction::Drop, "relay: short header dropped");
+    // Client side: a host-only type stamped with a guest's id (a relay the host should not have made) is refused.
+    Check(!ClientAcceptMsg(73, 2, 40), "client: travel order from a guest refused");
+    Check(ClientAcceptMsg(73, 0, 40), "client: travel order from the host accepted");
+    Check(!ClientAcceptMsg(161, 0, 40), "client: client-to-host type refused");
+    Check(ClientAcceptMsg(17, 3, 40) && !ClientAcceptMsg(17, 255, 40), "client: any-player type, sender 255 refused");
+    // Budget: normal rate passes, a flood is dropped, a sustained flood is kicked.
+    PeerBudget b;
+    uint32_t t = 1000;
+    bool ok = true;
+    for (int s = 0; s < 5; ++s, t += 1000)
+        for (int i = 0; i < 150; ++i) ok &= ChargeBudget(b, t, 200) == BudgetVerdict::Ok;
+    Check(ok, "budget: 150 msgs/s of 200 bytes pass");
+    PeerBudget f;
+    int drops = 0, kicks = 0;
+    for (int s = 0; s < 6; ++s, t += 1000)
+        for (int i = 0; i < 3000; ++i) {
+            const BudgetVerdict v = ChargeBudget(f, t, 100);
+            drops += v == BudgetVerdict::Drop;
+            kicks += v == BudgetVerdict::Kick;
+        }
+    Check(drops > 0 && kicks > 0, "budget: sustained flood dropped then kicked");
+    PeerBudget big;
+    Check(ChargeBudget(big, 5, 400u << 10) == BudgetVerdict::Drop, "budget: byte limit");
+    // Peer text.
+    Check(CleanPeerText("evil\r\n[12:00:00.000][tid 1] net: fake", 64) == "evil [12:00:00.000][tid 1] net: fake",
+          "peer text: CR/LF removed");
+    Check(CleanPeerText("a\x1b[31mb", 16) == "a [31mb", "peer text: ESC removed");
+    Check(CleanPeerText("x\xe2\x80\xae" "gpj.exe", 32) == "x gpj.exe", "peer text: bidi override removed");
+    Check(CleanPeerText("a\xe2\x80\xa8" "b", 8) == "a b", "peer text: line separator removed");
+    Check(CleanPeerText("\xc3\xa9\xc3\xa9\xc3\xa9", 5) == "\xc3\xa9\xc3\xa9", "peer text: cut on a UTF-8 boundary");
+    const char nm[24] = "<a href='x'>Bob&\n";
+    Check(CleanPlayerName(nm, sizeof(nm)) == "a href='x'Bob", "player name: markup characters removed");
+    const char full[24] = {'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A',
+                           'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A'};  // no terminator
+    Check(CleanPlayerName(full, sizeof(full)).size() == 23, "player name: unterminated buffer");
+    // Log lines: a peer string cannot start a new line or hide text.
+    Expect("player 'x\r\n[00:00:00.000][tid 1] fake' joined", "player 'x  [00:00:00.000][tid 1] fake' joined");
+    Expect("tab\there", "tab here");
+    Expect("rtl\xe2\x80\xae" "txt", "rtl txt");
+    Expect("caf\xc3\xa9 ok", "caf\xc3\xa9 ok");
+}
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
     SanitizeTests();
+    WirePolicyTests();
     SwfTests(argc, argv);
     GuestKitTests();
     printf("%d passed, %d failed\n", g_pass, g_fail);

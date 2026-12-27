@@ -538,6 +538,96 @@ bool SetPropText(void* obj, const std::string& name, const std::string& value) {
     return CallFunction(obj, L"SetPropertyText", &parms, sizeof(parms));
 }
 
+// ---- wire property checks (security, 2026-12-27) ------------------------------------------------------------------
+// A forwarded (guest -> host) or replayed (host -> guest) message is rebuilt from wire text. Before, the wire type
+// letter was trusted: an 'i' could write an int into an ObjectProperty (a pointer the script then follows) and 'n'
+// wrote 8 bytes into any field. Now each wire property must name a real property of the message class (the same
+// walk ReadMessage does, so only fields ReadMessage can send), of the class its letter stands for, and an object or
+// class value must be of the property's PropertyClass / MetaClass.
+struct MsgProp {
+    void* prop = nullptr;
+    std::string cls;  // "IntProperty", ...
+    uint32_t off = 0;
+};
+bool FindMsgProp(void* msgCls, const std::string& name, MsgProp& out) {
+    int depth = 0;
+    for (void* s = msgCls; s && depth < 32; s = ReadPtr(s, kStructSuper), ++depth) {
+        const std::string sn = ObjectName(s);
+        if (sn == "Message" || sn == "Object") break;
+        int guard = 0;
+        for (void* f = ReadPtr(s, kStructChildren); f && guard < 200; f = ReadPtr(f, kFieldNext), ++guard) {
+            if (ObjectName(f) != name) continue;
+            const std::string pc = ClassName(f);
+            if (pc.size() < 8 || pc.compare(pc.size() - 8, 8, "Property") != 0) continue;
+            uint32_t offU = 0;
+            if (!SafeReadU32(reinterpret_cast<uint8_t*>(f) + kPropOffset, offU) || offU < 0x28 || offU > 0x1000) return false;
+            out.prop = f;
+            out.cls = pc;
+            out.off = offU;
+            return true;
+        }
+    }
+    return false;
+}
+const char* PropClassForWireType(char t) {
+    switch (t) {
+        case 'n': return "NameProperty";
+        case 'i': return "IntProperty";
+        case 'f': return "FloatProperty";
+        case 'b': return "ByteProperty";
+        case 'B': return "BoolProperty";
+        case 'c': return "ClassProperty";
+        case 'o': return "ObjectProperty";
+        case 's': return "StrProperty";
+        default: return nullptr;
+    }
+}
+// UObjectProperty::PropertyClass and UClassProperty::MetaClass offsets, found once from Pawn.Owner (Actor),
+// Pawn.Controller (Controller) and Pawn.ControllerClass (class<Controller>). 0 = not yet, -1 = not found.
+int g_propClassOff = 0, g_metaClassOff = 0;
+int ScanForClass(void* prop, void* cls, int from, int to) {
+    if (!prop || !cls) return -1;
+    for (int o = from; o <= to; o += 4)
+        if (ReadPtr(prop, o) == cls) return o;
+    return -1;
+}
+void CalibratePropClassOffsets() {
+    if (g_propClassOff && g_metaClassOff) return;
+    void* pawn = g_lp.pawn;
+    if (!pawn) return;  // retried with the next message
+    void* actor = CachedClass("Actor");
+    void* controller = CachedClass("Controller");
+    const int a = ScanForClass(FindPropertyObject(pawn, "Owner"), actor, 0x78, 0xC0);
+    const int b = ScanForClass(FindPropertyObject(pawn, "Controller"), controller, 0x78, 0xC0);
+    g_propClassOff = (a > 0 && a == b) ? a : -1;
+    if (g_propClassOff > 0) {
+        // Pawn.ControllerClass is class<AIController> (UE2); Controller as a fallback.
+        void* cp = FindPropertyObject(pawn, "ControllerClass");
+        int c = ScanForClass(cp, CachedClass("AIController"), g_propClassOff + 4, 0xC4);
+        if (c < 0) c = ScanForClass(cp, controller, g_propClassOff + 4, 0xC4);
+        g_metaClassOff = c > 0 ? c : -1;
+    } else {
+        g_metaClassOff = -1;
+    }
+    Log("story: wire checks: PropertyClass offset %#x, MetaClass offset %#x%s", g_propClassOff, g_metaClassOff,
+        g_propClassOff < 0 ? " (not found: object properties of rebuilt messages stay None)" : "");
+}
+// The property's PropertyClass (ObjectProperty) or MetaClass (ClassProperty) name, or "" if unknown.
+std::string PropRefClassName(const MsgProp& mp) {
+    CalibratePropClassOffsets();
+    const int off = mp.cls == "ClassProperty" ? g_metaClassOff : g_propClassOff;
+    if (off <= 0) return {};
+    void* c = ReadPtr(mp.prop, off);
+    return c ? ObjectName(c) : std::string();
+}
+// Message classes are plain names (letters, digits, '_'), as are property names.
+bool PlainIdent(const std::string& s) {
+    if (s.empty() || s.size() > 64) return false;
+    for (char c : s)
+        if (!(isalnum(static_cast<unsigned char>(c)) || c == '_')) return false;
+    return true;
+}
+
 // Builds a live message of the wire class with the wire properties. "@pawn"/"@pc" become the local
 // player. outer: the script's outer (as Message.Allocate(script) does). Caller deletes it.
 void* BuildMessage(const WireMsg& m, void* outer, std::string& problems) {
@@ -554,6 +644,10 @@ void* BuildMessage(const WireMsg& m, void* outer, std::string& problems) {
         problems = "no StaticConstructObject";
         return nullptr;
     }
+    if (!PlainIdent(m.cls) || m.props.size() > 24) {
+        problems = "bad message class name or too many properties";
+        return nullptr;
+    }
     void* cls = CachedClass(m.cls);
     if (!cls || !ClassDerives(cls, "Message") || ClassIsAbstract(cls) == 1) {
         problems = "message class " + m.cls + " not loaded/usable";
@@ -565,12 +659,17 @@ void* BuildMessage(const WireMsg& m, void* outer, std::string& problems) {
         return nullptr;
     }
     for (const WireProp& p : m.props) {
-        const int off = FindPropertyOffset(msg, p.name.c_str());
-        if (off < 0x28) {
+        MsgProp mp;
+        const char* want = PropClassForWireType(p.type);
+        if (!PlainIdent(p.name) || !want || !FindMsgProp(cls, p.name, mp)) {
             problems += " ?" + p.name;
             continue;
         }
-        uint8_t* a = reinterpret_cast<uint8_t*>(msg) + off;
+        if (mp.cls != want) {
+            problems += " !" + p.name + "(type)";
+            continue;
+        }
+        uint8_t* a = reinterpret_cast<uint8_t*>(msg) + mp.off;
         bool ok = true;
         switch (p.type) {
             case 'n': {
@@ -606,7 +705,12 @@ void* BuildMessage(const WireMsg& m, void* outer, std::string& problems) {
             }
             case 'B': ok = SetBoolProp(msg, p.name.c_str(), p.val == "1"); break;
             case 'c': {
-                void* v = p.val == "None" ? nullptr : CachedClass(p.val);
+                void* v = nullptr;
+                if (p.val != "None") {
+                    const std::string meta = PropRefClassName(mp);
+                    v = PlainIdent(p.val) ? CachedClass(p.val) : nullptr;
+                    if (v && (meta.empty() || !ClassDerives(v, meta.c_str()))) v = nullptr;  // not a class<meta>
+                }
                 ok = v || p.val == "None";
                 SafeWrite(a, &v, 4);
                 break;
@@ -616,6 +720,10 @@ void* BuildMessage(const WireMsg& m, void* outer, std::string& problems) {
                 if (p.val == "@pawn") v = g_lp.pawn;
                 else if (p.val == "@pc") v = g_lp.controller;
                 else if (p.val != "None") v = ResolvePath(p.val);
+                if (v) {
+                    const std::string refCls = PropRefClassName(mp);
+                    if (refCls.empty() || !ClassDerives(ClassOf(v), refCls.c_str())) v = nullptr;  // wrong class: None
+                }
                 ok = v || p.val == "None";
                 SafeWrite(a, &v, 4);
                 break;
