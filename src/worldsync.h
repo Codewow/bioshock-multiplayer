@@ -26,6 +26,8 @@ void SetLootScale(float scale);
 // Multiplies the stack of a freshly rolled ItemStack when its item class is money, ammo or a
 // consumable (never plasmids, tonics, keys, quest items, diaries, ADAM). Returns true if changed.
 bool ScaleLootStack(void* itemStack);
+// Game thread. A Pickup's ItemStack (rolled now if it was not, scaled once like its own use does), or nullptr.
+void* PickupStackForSync(void* pickup);
 
 // --- internal helpers shared by doors.cpp / containers.cpp -----------------------------------------
 void StartDoors();

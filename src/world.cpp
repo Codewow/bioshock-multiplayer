@@ -8,6 +8,7 @@
 //   - anything else (containers, machines, keypads with UI): only logged for now.
 // See re/m4_world_objects.md.
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
@@ -27,6 +28,7 @@
 #include "net.h"
 #include "rep.h"
 #include "scripthook.h"
+#include "wire_policy.h"
 #include "worldsync.h"
 
 namespace coop {
@@ -49,6 +51,9 @@ const char* KindName(WorldEventKind k) {
         case WorldEventKind::HackFailed: return "failed a hack of";
         case WorldEventKind::RemoteUse: return "used (host runs it)";
         case WorldEventKind::HostState: return "state of";
+        case WorldEventKind::PickupLeft: return "took part of";
+        case WorldEventKind::PickupHeld: return "is taking (its box is open)";
+        case WorldEventKind::PickupBack: return "did not take";
     }
     return "?";
 }
@@ -93,31 +98,158 @@ struct LocalPickup {
     void* obj;
     std::string path;
     uint64_t at;
+    // 2026-12-28 (3-Market, ShotgunAnd00BuckPickup0 near the ammo cap): a partial take left the pickup in place with
+    // less in it; the other copies kept the full stack and gave it all again. What it held and what the player had.
+    void* stack = nullptr;
+    void* itemCls = nullptr;
+    int stackBefore = -1, invBefore = -1;
+    bool partialChecked = false;
+    // 2026-12-28 (3-Market, WeaponsPlasmidPickup4, Photographer's Eye): a first-of-its-kind pickup opens a box that
+    // pauses the game; the actor stays until it is closed, and after 4 s the watch gave up ("did not happen"), so the
+    // guest took the same tonic. used: the use's time; at: the wait's start, moved on while the game is paused.
+    uint64_t used = 0;
+    bool held = false;  // the others put it away already (PickupHeld)
 };
 std::vector<LocalPickup> g_pickups;  // local pickups waiting to be confirmed
+std::set<std::string> g_pickedSent;  // pickups this copy already announced as picked up (this level)
+// Another player's pickup put away here while its box is open (PickupHeld): who, and the collision to give back.
+struct HeldAway {
+    uint8_t from;
+    bool collide, block;
+};
+std::map<std::string, HeldAway> g_heldAway;
+bool LevelPaused(void* pawn);
+
+constexpr size_t kStackItemClassOff = 0x50, kStackSizeOff = 0x54;  // ItemStack (confirmed, re/m4_world_objects.md)
+int StackCount(void* stack) {
+    uint32_t n = 0;
+    if (!stack || !SafeReadU32(static_cast<uint8_t*>(stack) + kStackSizeOff, n) || static_cast<int32_t>(n) < 0 ||
+        n > static_cast<uint32_t>(kMaxPickupStack))
+        return -1;
+    return static_cast<int>(n);
+}
+// ShockPlayer.GetNumberOfItems(class<Item>) of the local player, -1 if unknown.
+int LocalItemCount(void* itemCls) {
+    void* pawn = ReadLocalPlayer().pawn;
+    if (!pawn || !itemCls || FunctionParmsSize(pawn, L"GetNumberOfItems") != 8) return -1;
+    const int ro = FunctionParamOffset(pawn, L"GetNumberOfItems", "ReturnValue");
+    if (ro != 4) return -1;
+    uint8_t parms[8] = {};
+    memcpy(parms, &itemCls, sizeof(itemCls));
+    bool ok = false;
+    {
+        ScopedNoScriptHooks quiet;
+        ok = CallFunction(pawn, L"GetNumberOfItems", parms, sizeof(parms));
+    }
+    int n = -1;
+    if (ok) memcpy(&n, parms + 4, 4);
+    return ok && n >= 0 ? n : -1;
+}
+
+// Another player's loot here: Destroy, or when the level refuses it (bNoDelete / bStatic) hidden with collision off,
+// so nobody can see or use (pick up) it here any more.
+void PutAwayPickup(void* obj, const char* who, const std::string& path) {
+    uint8_t parms[16] = {};
+    bool ok = CallFunction(obj, L"Destroy", parms, sizeof(parms));
+    const bool gone = GetBoolProp(obj, "bDeleteMe") == 1 || GetBoolProp(obj, "bPendingDelete") == 1;
+    if (!gone) {
+        const bool hid = SetBoolProp(obj, "bHidden", true);
+        const bool col = ActorSetCollision(obj, false, false);
+        Log("world: %s picked up %s -> Destroy refused (%d); hidden %d, collision off %d", who, path.c_str(), ok, hid, col);
+    } else {
+        Log("world: %s picked up %s -> removed here (%d)", who, path.c_str(), ok);
+    }
+}
+
+void SendPickedUp(const std::string& path) {
+    CapMap(g_pickedSent, 4096);
+    if (!g_pickedSent.insert(path).second) {
+        Log("world: %s was announced as picked up already; not sent again", path.c_str());
+        return;
+    }
+    Log("world: picked up %s -> remove for others", path.c_str());
+    SendWorldEvent(WorldEventKind::PickedUp, path);
+}
+
+// The picker's copy, once after the use: a partial take is announced with what is left.
+void CheckPartialTake(LocalPickup& lp, uint64_t now) {
+    // The use hook runs before Pickup.OnUsed; its take is done by the next frames (a full take fades in 0.2 s).
+    if (lp.partialChecked || now - lp.at < 150) return;
+    lp.partialChecked = true;
+    if (lp.stackBefore < 1 || !ObjectInGObjects(lp.obj)) return;
+    const bool tookAll = GetBoolProp(lp.obj, "bShowHudElements") == 0;
+    // The stack the pickup holds now (LootSlot.Loot), not a pointer kept from before the take.
+    void* slot = GetObjectProp(lp.obj, "LootSlot");
+    void* stack = slot ? GetObjectProp(slot, "Loot") : nullptr;
+    if (stack != lp.stack) stack = nullptr;
+    const int cur = StackCount(stack);
+    const int inv = lp.invBefore >= 0 ? LocalItemCount(lp.itemCls) : -1;
+    const int left = PartialTakeLeft(tookAll, lp.stackBefore, cur, lp.invBefore, inv);
+    if (left == 0) return;
+    if (left < 0) {
+        // Everything came in but the game left the pickup: a full pick, put away here too.
+        Log("world: %s: all %d taken (inventory %d -> %d) but the pickup stayed; full pick", lp.path.c_str(), lp.stackBefore,
+            lp.invBefore, inv);
+        PutAwayPickup(lp.obj, "we", lp.path);
+        return;
+    }
+    if (stack && cur != left) SafeWriteU32(static_cast<uint8_t*>(stack) + kStackSizeOff, static_cast<uint32_t>(left));
+    const std::string wire = PickupLeftWire(lp.path, left, 127);  // WorldMsg.path is 128 bytes
+    Log("world: partial pickup of %s: %d -> %d left (inventory %d -> %d) -> others lower theirs%s", lp.path.c_str(),
+        lp.stackBefore, left, lp.invBefore, inv, wire.empty() ? " (path too long: not sent)" : "");
+    if (!wire.empty()) SendWorldEvent(WorldEventKind::PickupLeft, wire);
+}
 
 bool PickupGone(const LocalPickup& lp) {
     // Shift 13 (user: "interacting in quick succession drops the FPS"): FindObjectByPath scanned every object
     // (~74,000, a name string each) every frame for each pickup awaiting confirmation (up to 4 s each). The
     // object's own GObjects slot says the same in O(1).
     if (!ObjectInGObjects(lp.obj) || ObjectName(lp.obj) != lp.path.substr(lp.path.find_last_of('.') + 1)) return true;
+    // A pickup whose LootSlot was freed has given its item away (a take that left the actor standing): gone, the same
+    // rule that refuses a use of it (PickupUseGone).
     return GetBoolProp(lp.obj, "bDeleteMe") == 1 || GetBoolProp(lp.obj, "bPendingDelete") == 1 || GetBoolProp(lp.obj, "bHidden") == 1 ||
-           GetBoolProp(lp.obj, "bCollideActors") == 0;
+           GetBoolProp(lp.obj, "bCollideActors") == 0 || GetObjectProp(lp.obj, "LootSlot") == nullptr;
 }
 
 void ConfirmPickups() {
     const uint64_t now = GetTickCount64();
     static uint64_t lastAt = 0;  // every 100 ms is plenty
+    static uint64_t pausedSince = 0;
     if (now - lastAt < 100) return;
+    const uint64_t gap = now - lastAt;
     lastAt = now;
+    // The pause onset is followed with no pickup waiting too: a pause from before the use (a menu, another box) is not
+    // that pickup's box.
+    const bool paused = LevelPaused(ReadLocalPlayer().pawn);
+    if (!paused) pausedSince = 0;
+    else if (!pausedSince) pausedSince = now;
+    if (g_pickups.empty()) return;
+    // The wait counts unpaused time only (a box can stay open for as long as the player reads it).
+    const uint64_t hold = paused ? gap : (gap > 300 ? gap - 100 : 0);
     for (auto it = g_pickups.begin(); it != g_pickups.end();) {
-        if (PickupGone(*it)) {
-            Log("world: picked up %s -> remove for others", it->path.c_str());
-            SendWorldEvent(WorldEventKind::PickedUp, it->path);
-        } else if (now - it->at < 4000) {  // a plasmid pickup plays its injection first
+        if (hold && it->at < now) it->at = it->at + hold > now ? now : it->at + hold;
+        if (!paused && !PickupGone(*it)) CheckPartialTake(*it, now);
+        const PickupStep step = JudgeLocalPickup(it->held, paused, pausedSince, it->used, PickupGone(*it), now - it->at >= 4000);
+        if (step == PickupStep::Wait) {
             ++it;
             continue;
-        } else {
+        }
+        if (step == PickupStep::Held) {
+            it->held = true;
+            if (!LootIsPersonal()) {
+                Log("world: picked up %s (its box paused the game %llu ms after the use) -> put away for others now", it->path.c_str(),
+                    static_cast<unsigned long long>(pausedSince - it->used));
+                SendWorldEvent(WorldEventKind::PickupHeld, it->path);
+            }
+            ++it;
+            continue;
+        }
+        if (step == PickupStep::Final) {
+            SendPickedUp(it->path);
+        } else if (step == PickupStep::Undo) {
+            Log("world: pickup of %s did not happen after its box (still there after 4 s) -> the others get it back", it->path.c_str());
+            if (!LootIsPersonal()) SendWorldEvent(WorldEventKind::PickupBack, it->path);
+        } else {  // a plasmid pickup plays its injection first: the 4 s cover it
             Log("world: pickup of %s did not happen (still there after 4 s); others keep theirs", it->path.c_str());
         }
         it = g_pickups.erase(it);
@@ -293,12 +425,39 @@ void RestoreEscortSummoner(const char* why);
 bool OnLocalUse(void* obj) {
     const std::string path = ObjectPath(obj);
     const std::string cls = ClassName(obj);
+    // A pickup already taken here (deleted, its LootSlot freed): the game's use faulted in GetLoot, and the pickup was
+    // announced a second time.
+    if (IsA(obj, "Pickup") && PickupUseGone(true, GetBoolProp(obj, "bDeleteMe") == 1, GetBoolProp(obj, "bPendingDelete") == 1,
+                                            GetObjectProp(obj, "LootSlot") != nullptr)) {
+        Log("world: use of %s refused: it is already gone here", path.c_str());
+        return true;
+    }
+    // Another player's loot, put away here (Destroy refused: hidden, collision off) is gone for this player too: a use
+    // of the hidden copy gave the item a second time (BS2 round 20, RedLight Beer_Pickup1; same path here).
+    if (LootUseRefused(IsA(obj, "Pickup"), GetBoolProp(obj, "bHidden") == 1, GetBoolProp(obj, "bCollideActors") != 0,
+                       LootIsPersonal())) {
+        Log("world: use of %s refused: another player took it (loot is the picker's)", path.c_str());
+        return true;
+    }
     if (IsA(obj, "Pickup") && LootIsPersonal()) {
         Log("world: picked up %s (%s) -> personal loot, others keep theirs", path.c_str(), cls.c_str());
     } else if (IsA(obj, "Pickup")) {
         // Sent once the pickup is really gone here: a refused pickup (a plasmid with no free slot,
         // inventory full) took the item away from everyone else.
-        g_pickups.push_back({obj, path, GetTickCount64()});
+        // A second use while the first is still watched (room made in between) starts the watch afresh.
+        LocalPickup lp{obj, path, GetTickCount64()};
+        lp.used = lp.at;
+        lp.stack = PickupStackForSync(obj);
+        lp.stackBefore = StackCount(lp.stack);
+        if (lp.stackBefore >= 1) {
+            lp.itemCls = ReadPtr(lp.stack, kStackItemClassOff);
+            lp.invBefore = LocalItemCount(lp.itemCls);
+        }
+        Log("world: use of pickup %s: stack %d, inventory %d", path.c_str(), lp.stackBefore, lp.invBefore);
+        bool pending = false;
+        for (auto& w : g_pickups)
+            if (w.obj == obj) lp.held = w.held, w = lp, pending = true;
+        if (!pending) g_pickups.push_back(lp);
     } else if (ReplayableUse(obj)) {
         Log("world: used %s (%s) -> replay for others", path.c_str(), cls.c_str());
         SendWorldEvent(WorldEventKind::Used, path);
@@ -813,6 +972,11 @@ void RunRemoteUse(const Pending& e, void* localController) {
         return;
     }
     // Anything else the host decides: the host player's own use (the closest the host has to "that player used it").
+    // Never a pickup: that would hand the client's loot to the host player.
+    if (IsA(obj, "Pickup")) {
+        Log("world: remote use: player %u used pickup %s -> not run on the host (loot is the picker's)", e.from, e.path.c_str());
+        return;
+    }
     bool ok = false;
     if (localController) {
         ScopedNoScriptHooks quiet;
@@ -865,7 +1029,85 @@ void ApplyHostState(const Pending& e) {
     }
 }
 
+// Another player took part of a pickup: lower this copy's stack to what is left (never raise it).
+void ApplyPickupLeft(const Pending& e) {
+    std::string path;
+    int left = 0;
+    if (!ParsePickupLeft(e.path, path, left)) {
+        Log("world: player %u sent a bad partial pickup '%s'; ignored", e.from, e.path.c_str());
+        return;
+    }
+    if (LootIsPersonal()) return;  // everyone keeps their own copy
+    void* obj = FindObjectByPath(path);
+    if (!obj || !IsA(obj, "Pickup")) {
+        Log("world: player %u took part of %s, but %s", e.from, path.c_str(), obj ? "it is not a pickup here" : "it is not in this world");
+        return;
+    }
+    if (PickupUseGone(true, GetBoolProp(obj, "bDeleteMe") == 1, GetBoolProp(obj, "bPendingDelete") == 1,
+                      GetObjectProp(obj, "LootSlot") != nullptr) ||
+        LootUseRefused(true, GetBoolProp(obj, "bHidden") == 1, GetBoolProp(obj, "bCollideActors") != 0, false)) {
+        Log("world: player %u took part of %s, which is gone here already", e.from, path.c_str());
+        return;
+    }
+    void* stack = PickupStackForSync(obj);
+    const int have = StackCount(stack);
+    const int set = PickupLeftApply(have, left);
+    if (set < 0) {
+        Log("world: player %u took part of %s: %d left there, %d here; kept", e.from, path.c_str(), left, have);
+        return;
+    }
+    SafeWriteU32(static_cast<uint8_t*>(stack) + kStackSizeOff, static_cast<uint32_t>(set));
+    Log("world: player %u took part of %s -> %d -> %d left here", e.from, path.c_str(), have, set);
+}
+
+// Another player's pickup opened its box (the game paused there): put it away here now, restorable.
+void ApplyPickupHeld(const Pending& e) {
+    if (LootIsPersonal()) return;  // everyone keeps their own copy
+    void* obj = FindObjectByPath(e.path);
+    if (!obj || !IsA(obj, "Pickup")) {
+        Log("world: player %u is taking %s, but %s", e.from, e.path.c_str(), obj ? "it is not a pickup here" : "it is not in this world");
+        return;
+    }
+    if (PickupUseGone(true, GetBoolProp(obj, "bDeleteMe") == 1, GetBoolProp(obj, "bPendingDelete") == 1,
+                      GetObjectProp(obj, "LootSlot") != nullptr) ||
+        GetBoolProp(obj, "bHidden") == 1) {
+        Log("world: player %u is taking %s, which is gone here already", e.from, e.path.c_str());
+        return;
+    }
+    CapMap(g_heldAway, 4096);
+    g_heldAway[e.path] = {e.from, GetBoolProp(obj, "bCollideActors") == 1, GetBoolProp(obj, "bBlockActors") == 1};
+    const bool hid = SetBoolProp(obj, "bHidden", true);
+    const bool col = ActorSetCollision(obj, false, false);
+    Log("world: player %u is taking %s (its box is open there) -> put away here for now (hidden %d, collision off %d)", e.from,
+        e.path.c_str(), hid, col);
+}
+
+// That pickup did not happen after all: give it back here (only one this copy put away for that same player).
+void ApplyPickupBack(const Pending& e) {
+    auto it = g_heldAway.find(e.path);
+    if (it == g_heldAway.end() || it->second.from != e.from) {
+        Log("world: player %u did not take %s, which is not put away here for that player; ignored", e.from, e.path.c_str());
+        return;
+    }
+    const HeldAway h = it->second;
+    g_heldAway.erase(it);
+    void* obj = FindObjectByPath(e.path);
+    if (!obj || !IsA(obj, "Pickup") || GetBoolProp(obj, "bDeleteMe") == 1 || GetBoolProp(obj, "bPendingDelete") == 1) return;
+    const bool shown = SetBoolProp(obj, "bHidden", false);
+    const bool col = ActorSetCollision(obj, h.collide, h.block);
+    Log("world: player %u did not take %s -> back here (shown %d, collision %d/%d: %d)", e.from, e.path.c_str(), shown, h.collide,
+        h.block, col);
+}
+
 void ApplyRemote(const Pending& e, void* localController) {
+    if (e.kind == WorldEventKind::PickupHeld) {
+        ApplyPickupHeld(e);
+        return;
+    }
+    if (e.kind == WorldEventKind::PickupBack) {
+        ApplyPickupBack(e);
+        return;
+    }
     if (e.kind == WorldEventKind::HostState) {
         ApplyHostState(e);
         return;
@@ -878,6 +1120,10 @@ void ApplyRemote(const Pending& e, void* localController) {
         RunRemoteUse(e, localController);
         return;
     }
+    if (e.kind == WorldEventKind::PickupLeft) {
+        ApplyPickupLeft(e);
+        return;
+    }
     void* obj = FindObjectByPath(e.path);
     if (!obj) {
         Log("world: player %u %s %s, but it is not in this world", e.from, KindName(e.kind), e.path.c_str());
@@ -887,7 +1133,10 @@ void ApplyRemote(const Pending& e, void* localController) {
         Log("world: %s has no OnUsed; ignoring %s from player %u", e.path.c_str(), KindName(e.kind), e.from);
         return;
     }
-    if (e.kind == WorldEventKind::Used) {
+    if (e.kind == WorldEventKind::Used && IsA(obj, "Pickup")) {
+        // Pickups go as "picked up" (the picker keeps the item), never as a replayed use.
+        Log("world: player %u used pickup %s -> not replayed here (loot is the picker's)", e.from, e.path.c_str());
+    } else if (e.kind == WorldEventKind::Used) {
         ScopedNoScriptHooks quiet;
         bool ok = CallFunction(localController, L"DispatchOnUsedEvents", &obj, sizeof(obj));
         Log("world: player %u used %s -> replayed (%d)", e.from, e.path.c_str(), ok);
@@ -907,19 +1156,10 @@ void ApplyRemote(const Pending& e, void* localController) {
         StoryEchoEnd();
         Log("world: SYNC REPAIR: player %u picked up audio log %s -> the host player takes it too (%d)", e.from, e.path.c_str(), ok);
     } else if (e.kind == WorldEventKind::PickedUp) {
-        uint8_t parms[16] = {};
-        bool ok = CallFunction(obj, L"Destroy", parms, sizeof(parms));
-        // Level-placed pickups can refuse Destroy (bNoDelete / bStatic): then hide them and take away
-        // their collision, so nobody can see or use (pick up) them here any more.
-        const bool gone = GetBoolProp(obj, "bDeleteMe") == 1 || GetBoolProp(obj, "bPendingDelete") == 1;
-        if (!gone) {
-            const bool hid = SetBoolProp(obj, "bHidden", true);
-            const bool col = ActorSetCollision(obj, false, false);
-            Log("world: player %u picked up %s -> Destroy refused (%d); hidden %d, collision off %d", e.from, e.path.c_str(), ok,
-                hid, col);
-        } else {
-            Log("world: player %u picked up %s -> removed here (%d)", e.from, e.path.c_str(), ok);
-        }
+        g_heldAway.erase(e.path);
+        char who[24];
+        snprintf(who, sizeof(who), "player %u", e.from);
+        PutAwayPickup(obj, who, e.path);
     }
 }
 }  // namespace
@@ -932,6 +1172,12 @@ void QueueRemoteWorldEvent(WorldEventKind kind, const std::string& path, uint8_t
 }
 
 void UpdateWorld() {
+    static uintptr_t level = 0;
+    if (LevelSwapped(level)) {  // new objects: earlier pickups and their announcements are of the old level
+        g_pickups.clear();
+        g_pickedSent.clear();
+        g_heldAway.clear();
+    }
     LocalPlayer p = ReadLocalPlayer();
     UpdateRemoteDrain();  // also while the host is dead (co-op wait: the guest fights on alone)
     if (IsHost()) UpdateEscortSummoner();

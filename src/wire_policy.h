@@ -131,4 +131,39 @@ constexpr float kMaxCoopDelta = 20000.f;    // health one damage message may tak
 constexpr float kCoopClaimRange = 30000.f;  // claimant to the enemy it damaged or killed (uu)
 constexpr float kCoopMeleeRange = 1500.f;  // melee lunges and position lag
 bool PlausibleCoopDamage(float delta, float crit, float atten, int hits);
+
+// ---- co-op world loot (world.cpp) ----
+// Shared loot: a pickup another player took is put away on every other copy (Destroy, or when the level refuses it:
+// hidden with collision off). Such a copy is gone for this player too: a use of it gives nothing. Personal loot keeps
+// every copy (nothing is put away), so nothing is refused there.
+inline bool LootUseRefused(bool isPickup, bool hidden, bool collides, bool personalLoot) {
+    return isPickup && !personalLoot && hidden && !collides;
+}
+// A pickup that is no longer there to use, in any loot mode: deleted or about to be, or without its LootSlot (the
+// game's GetLoot reads through it; a use of one already taken here faulted in the engine).
+inline bool PickupUseGone(bool isPickup, bool deleteMe, bool pendingDelete, bool hasLootSlot) {
+    return isPickup && (deleteMe || pendingDelete || !hasLootSlot);
+}
+// Partial pickups (stock: a pickup that does not fit the inventory stays with what is left). The picker's copy sends
+// world event PickupLeft "<path>|<count>"; the other copies lower their own stack to it (never raise it).
+constexpr int kMaxPickupStack = 100000;
+// After the picker's use: the count to announce (>= 1), 0 = nothing to announce, -1 = everything was taken (a full
+// pick). tookAll: the game took the pickup (bShowHudElements off). Counts < 0 = unknown. The inventory count covers a
+// take that did not lower the pickup's own stack.
+int PartialTakeLeft(bool tookAll, int stackBefore, int stackNow, int invBefore, int invNow);
+// "<path>|<left>", or "" when the path is empty or has a '|', left is out of range, or it is longer than maxLen
+// (the wire field would cut it, and a cut number reads as a different count).
+std::string PickupLeftWire(const std::string& path, int left, size_t maxLen);
+bool ParsePickupLeft(const std::string& wire, std::string& path, int& left);
+// The receiver's new stack for an announced count: only ever lower (-1 = leave it).
+inline int PickupLeftApply(int localStack, int left) { return left >= 1 && left < localStack ? left : -1; }
+// A local pickup waiting to be confirmed (world.cpp ConfirmPickups; same rule as BS2). A first-of-its-kind pickup (a
+// new tonic or plasmid) opens a box that pauses the game, and the actor goes only once the box is closed.
+// Held: the game paused within 2 s of the use, so the others put it away now, restorable. Final: the actor is gone,
+// the others remove it. Undo: it was held but is still here once the game runs again and the wait is over (the pick
+// failed): the others get it back. Refused: never held and still here after the wait.
+enum class PickupStep { Wait, Held, Final, Undo, Refused };
+constexpr uint64_t kPickupBoxPauseMs = 2000;
+PickupStep JudgeLocalPickup(bool heldSent, bool paused, uint64_t pausedSince, uint64_t used, bool gone, bool waitOver);
+
 }  // namespace coop

@@ -11,7 +11,7 @@ enum class NetTransport { Enet, Steam };
 // The public project page (README, releases, issues). One constant; coop.ini [General] RepoUrl may override it.
 constexpr const char* kRepoUrl = "https://github.com/Codewow/bioshock-multiplayer";
 // Mod version shown in server listings (README "early release (v0.1.0)").
-constexpr const char* kModVersion = "0.1.3";
+constexpr const char* kModVersion = "0.1.4";
 
 struct Config {
     std::string repoUrl = kRepoUrl;

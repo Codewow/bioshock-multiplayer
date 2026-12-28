@@ -392,6 +392,64 @@ void ServerListTests() {
 // Security (2026-12-27): message routing policy, receive budgets, peer text, log line forging.
 void WirePolicyTests() {
     using namespace coop;
+    // Loot sync: another player's pickup, put away here (hidden, collision off), is not usable; anything else is.
+    Check(LootUseRefused(true, true, false, false), "loot: a pickup another player took is not usable here");
+    Check(!LootUseRefused(true, false, true, false) && !LootUseRefused(true, true, true, false) &&
+              !LootUseRefused(false, true, false, false) && !LootUseRefused(true, true, false, true),
+          "loot: live pickups, level-hidden colliding ones, non-pickups and personal loot stay usable");
+    // A pickup already taken here (deleted or pending, LootSlot freed) is not used again; a live one or a non-pickup is.
+    Check(PickupUseGone(true, true, false, true) && PickupUseGone(true, false, true, true) && PickupUseGone(true, false, false, false),
+          "loot: a deleted pickup or one without a LootSlot is gone");
+    Check(!PickupUseGone(true, false, false, true) && !PickupUseGone(false, true, true, false), "loot: live pickups and non-pickups usable");
+    // Partial takes (stock: what does not fit stays in the pickup).
+    Check(PartialTakeLeft(false, 4, 2, 2, 4) == 2, "loot: partial take, stack lowered -> what is left");
+    Check(PartialTakeLeft(false, 4, 4, 2, 4) == 2, "loot: partial take, stack kept but inventory grew -> left from the inventory");
+    Check(PartialTakeLeft(false, 4, 4, 0, 4) == -1 && PartialTakeLeft(false, 4, 4, 0, 9) == -1, "loot: all came in, pickup stayed -> full pick");
+    Check(PartialTakeLeft(true, 4, 2, 2, 4) == 0, "loot: full take is the picked-up path, not partial");
+    Check(PartialTakeLeft(false, 4, 4, 2, 2) == 0 && PartialTakeLeft(false, 4, 4, -1, -1) == 0 && PartialTakeLeft(false, 4, 4, 5, 3) == 0,
+          "loot: nothing taken (inventory full, unknown, or lower) -> nothing sent");
+    Check(PartialTakeLeft(false, -1, 2, 2, 4) == 0 && PartialTakeLeft(false, 0, 0, 0, 4) == 0 &&
+              PartialTakeLeft(false, kMaxPickupStack + 1, 1, 0, 1) == 0,
+          "loot: unknown or bad stack before -> nothing sent");
+    Check(PartialTakeLeft(false, 4, 0, 2, 4) == 2, "loot: an emptied stack field falls back to the inventory");
+    // First-of-its-kind box (JudgeLocalPickup): used at 1000.
+    Check(JudgeLocalPickup(false, true, 2500, 1000, false, false) == PickupStep::Held, "loot: box paused 1.5 s after the use -> held for others");
+    Check(JudgeLocalPickup(false, true, 3000, 1000, false, false) == PickupStep::Wait &&
+              JudgeLocalPickup(false, true, 900, 1000, false, false) == PickupStep::Wait,
+          "loot: a pause 2 s+ after the use, or from before it, is not its box");
+    Check(JudgeLocalPickup(true, true, 2500, 1000, false, true) == PickupStep::Wait, "loot: held, box still open -> wait (no repeat)");
+    Check(JudgeLocalPickup(true, false, 0, 1000, true, false) == PickupStep::Final &&
+              JudgeLocalPickup(false, false, 0, 1000, true, false) == PickupStep::Final,
+          "loot: gone -> final");
+    Check(JudgeLocalPickup(true, false, 0, 1000, false, true) == PickupStep::Undo, "loot: held, still there after the wait -> back to the others");
+    Check(JudgeLocalPickup(false, false, 0, 1000, false, true) == PickupStep::Refused &&
+              JudgeLocalPickup(false, false, 0, 1000, false, false) == PickupStep::Wait,
+          "loot: never held, still there -> others keep theirs; before the wait -> wait");
+    Check(JudgeLocalPickup(true, true, 2500, 1000, false, true) != PickupStep::Undo, "loot: no undo while the game is still paused");
+    {
+        Check(PickupLeftWire("3-Market.ShotgunAnd00BuckPickup0", 2, 127) == "3-Market.ShotgunAnd00BuckPickup0|2", "loot: partial wire");
+        Check(PickupLeftWire("", 2, 127).empty() && PickupLeftWire("a|b", 2, 127).empty() && PickupLeftWire("a.b", 0, 127).empty() &&
+                  PickupLeftWire("a.b", kMaxPickupStack + 1, 127).empty(),
+              "loot: partial wire refuses empty/barred paths and bad counts");
+        Check(PickupLeftWire(std::string(125, 'x'), 7, 127).size() == 127 && PickupLeftWire(std::string(125, 'x'), 17, 127).empty(),
+              "loot: partial wire never longer than the field (a cut number would be a different count)");
+        std::string p;
+        int n = 0;
+        Check(ParsePickupLeft("3-Market.ShotgunAnd00BuckPickup0|2", p, n) && p == "3-Market.ShotgunAnd00BuckPickup0" && n == 2,
+              "loot: partial parse");
+        Check(ParsePickupLeft("a.b|100000", p, n) && n == kMaxPickupStack, "loot: partial parse at the cap");
+        bool bad = false;
+        for (const char* w : {"", "|2", "a.b", "a.b|", "a.b|0", "a.b|-1", "a.b|+2", "a.b|2x", "a.b| 2", "a.b|100001", "a.b|9999999",
+                              "a|b|2", "a.b|00000000002", "chair|x|1"})
+            bad |= ParsePickupLeft(w, p, n);
+        Check(!bad, "loot: partial parse refuses malformed, zero, negative, oversized and multi-bar input");
+        const std::string round = PickupLeftWire("L.P", 37, 127);
+        Check(ParsePickupLeft(round, p, n) && p == "L.P" && n == 37, "loot: partial wire round trip");
+    }
+    Check(PickupLeftApply(4, 2) == 2 && PickupLeftApply(4, 3) == 3, "loot: partial lowers the stack here");
+    Check(PickupLeftApply(2, 2) == -1 && PickupLeftApply(2, 4) == -1 && PickupLeftApply(-1, 2) == -1 && PickupLeftApply(4, 0) == -1 &&
+              PickupLeftApply(1, 1) == -1,
+          "loot: partial never raises, never empties, needs a known stack");
     // Host-only types a guest might send to kToAll to speak for the host: never relayed, never handled.
     for (int t : {65, 66, 69, 71, 73, 75, 80, 83, 87, 90, 113, 128, 162, 163, 164, 165, 178, 184})
         Check(HostRouteClientMsg(static_cast<uint8_t>(t), 255, 10) == RelayAction::Drop, "relay: host-only type from a client dropped");

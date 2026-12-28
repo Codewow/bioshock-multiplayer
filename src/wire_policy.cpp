@@ -286,4 +286,46 @@ uint64_t JoinPasswordTag(const std::string& password) {
     }
     return h ? h : 1;
 }
+
+
+int PartialTakeLeft(bool tookAll, int stackBefore, int stackNow, int invBefore, int invNow) {
+    if (tookAll || stackBefore < 1 || stackBefore > kMaxPickupStack) return 0;
+    if (stackNow >= 1 && stackNow < stackBefore) return stackNow;  // the game lowered the pickup's stack
+    if (invBefore >= 0 && invNow > invBefore) {                      // items came in, the stack stayed as it was
+        const long long left = static_cast<long long>(stackBefore) - (static_cast<long long>(invNow) - invBefore);
+        return left >= 1 ? static_cast<int>(left) : -1;
+    }
+    return 0;
+}
+
+PickupStep JudgeLocalPickup(bool heldSent, bool paused, uint64_t pausedSince, uint64_t used, bool gone, bool waitOver) {
+    if (gone) return PickupStep::Final;
+    if (!heldSent && paused && pausedSince >= used && pausedSince - used < kPickupBoxPauseMs) return PickupStep::Held;
+    if (waitOver && !paused) return heldSent ? PickupStep::Undo : PickupStep::Refused;
+    return PickupStep::Wait;
+}
+
+std::string PickupLeftWire(const std::string& path, int left, size_t maxLen) {
+    if (path.empty() || path.find('|') != std::string::npos || left < 1 || left > kMaxPickupStack) return std::string();
+    std::string w = path + "|" + std::to_string(left);
+    return w.size() <= maxLen ? w : std::string();
+}
+
+bool ParsePickupLeft(const std::string& wire, std::string& path, int& left) {
+    const size_t bar = wire.find('|');
+    if (bar == std::string::npos || bar == 0 || wire.find('|', bar + 1) != std::string::npos) return false;
+    const size_t nd = wire.size() - bar - 1;
+    if (nd < 1 || nd > 6) return false;
+    int v = 0;
+    for (size_t i = bar + 1; i < wire.size(); ++i) {
+        const char c = wire[i];
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    if (v < 1 || v > kMaxPickupStack) return false;
+    path = wire.substr(0, bar);
+    left = v;
+    return true;
+}
+
 }  // namespace coop

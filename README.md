@@ -2,9 +2,9 @@
 
 A fan-made multiplayer mod for **BioShock Remastered** on PC (Steam).
 
-**Status: early release (v0.1.3).**
+**Status: early release (v0.1.4).**
 
-**v0.1.3 changes the network protocol: every player needs v0.1.3.** Older versions can't join a v0.1.3 game, and a v0.1.3 copy can't join an older one.
+**v0.1.4 fixes co-op loot: an item one player takes can no longer be taken again by another.** v0.1.3 and v0.1.4 can play together, but update everyone to v0.1.4 for the fixes. Versions before v0.1.3 can't join (v0.1.3 changed the network protocol).
 
 ## What it does
 

@@ -416,21 +416,29 @@ bool OnOpenContainer(void* self, void* /*func*/, void* parms) {
     return true;
 }
 
-bool OnPickupUsed(void* self, void* /*func*/, void* /*parms*/) {
-    if (fabsf(CurrentLootScale() - 1.f) < 0.001f || !self || g_scaled.count(self)) return false;
-    g_scaled.insert(self);
+// The pickup's rolled ItemStack (rolled now if it was not yet, as OnUsed would), scaled once like OnPickupUsed does;
+// nullptr without a LootSlot (GetLoot reads through it) or a stack.
+void* PickupLootStack(void* self, bool scale) {
+    if (!self || !GetObjectProp(self, "LootSlot")) return nullptr;
     const int offRolled = FindPropertyOffset(self, "EverRolled");  // bool, first in its dword: bit 0x1
     uint32_t bits = 0;
-    if (offRolled < 0 || !SafeReadU32(reinterpret_cast<uint8_t*>(self) + offRolled, bits)) return false;
+    if (offRolled < 0 || !SafeReadU32(reinterpret_cast<uint8_t*>(self) + offRolled, bits)) return nullptr;
     if (!(bits & 1)) {
         // Roll now (what OnUsed would do next) so the stack exists to scale; mark it rolled so
         // OnUsed does not roll again.
-        if (FunctionParmsSize(self, L"RollLoot") != 0 || !CallFunction(self, L"RollLoot")) return false;
+        if (FunctionParmsSize(self, L"RollLoot") != 0 || !CallFunction(self, L"RollLoot")) return nullptr;
         SafeWriteU32(reinterpret_cast<uint8_t*>(self) + offRolled, bits | 1);
     }
     void* stack = nullptr;
     if (FunctionParmsSize(self, L"GetLoot") == 4) CallFunction(self, L"GetLoot", &stack, sizeof(stack));
-    ScaleLootStack(stack);
+    if (stack && !IsA(stack, "ItemStack")) return nullptr;
+    if (scale && fabsf(CurrentLootScale() - 1.f) >= 0.001f && g_scaled.insert(self).second) ScaleLootStack(stack);
+    return stack;
+}
+
+bool OnPickupUsed(void* self, void* /*func*/, void* /*parms*/) {
+    if (fabsf(CurrentLootScale() - 1.f) < 0.001f || !self || g_scaled.count(self)) return false;
+    PickupLootStack(self, true);
     return false;
 }
 
@@ -591,6 +599,9 @@ void ResetAll() {
     g_classCache.clear();
 }
 }  // namespace
+
+// Game thread (world.cpp, partial pickups): the pickup's ItemStack, rolled and scaled the way its own use would.
+void* PickupStackForSync(void* pickup) { return PickupLootStack(pickup, true); }
 
 void OnLootPolicyChanged() {
     g_leases.clear();
